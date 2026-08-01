@@ -1,0 +1,55 @@
+name: LAND Smoke
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  smoke:
+    runs-on: macos-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile tracked Python
+        run: |
+          python - <<'PY'
+          import py_compile
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          files = subprocess.check_output(
+              ["git", "ls-files", "*.py"],
+              text=True,
+          ).splitlines()
+          files = [path for path in files if path and Path(path).exists()]
+          failed = []
+          for path in files:
+              try:
+                  py_compile.compile(path, doraise=True)
+              except Exception as exc:
+                  failed.append((path, exc))
+          if failed:
+              for path, exc in failed:
+                  print(f"FAIL {path}: {exc}")
+              sys.exit(1)
+          print(f"compiled {len(files)} tracked Python files")
+          PY
+
+      - name: Local-data smoke test when private DB exists
+        run: |
+          if [ -f db/land_intel.db ]; then
+            python scripts/smoke_test.py
+          else
+            echo "db/land_intel.db is private/local-only; skipping data-dependent smoke test in GitHub Actions."
+          fi

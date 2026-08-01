@@ -11,12 +11,22 @@ token.txt
 db/*.db
 db/*.db-shm
 db/*.db-wal
+db/backups/
 data/*.db
 data/*.db-shm
 data/*.db-wal
+data/database/
 data/database/*.db
 data/database/*.db-shm
 data/database/*.db-wal
+database/*.db
+database/*.db-shm
+database/*.db-wal
+database/**/*.db
+database/**/*.db-shm
+database/**/*.db-wal
+database/*.empty_placeholder_*
+database/housepro_export_*/
 # 土地主清冊 Excel（含個資，不進 git）
 data/land_master/*.xlsx
 data/land_master/*.xls
@@ -35,6 +45,7 @@ excel土地資料維護/電傳錯誤/
 
 # 執行期產生的 JSON 資料（keyword trends 等）
 data/*.json
+data/manual/*.csv
 
 # CSV 原始資料（體積大，不入版控）
 csv/
@@ -46,6 +57,25 @@ logs/
 # 輸出報表
 output/
 outputs/
+reports/
+
+# 本機電傳解析來源 / 個案文字，不進 public GitHub
+電傳解析/
+
+# 手機拜訪地圖本機快取 / 開放資料 / 本機憑證，不進 public GitHub
+mobile_web/*.db
+mobile_web/*.db-shm
+mobile_web/*.db-wal
+mobile_web/*.zip
+mobile_web/open_data/
+mobile_web/certs/
+mobile_web/.pytest_cache/
+.playwright-cli/
+
+# 官方證據附件保留本機，不進 git；README 規則可追蹤
+evidence/official/**/*.pdf
+evidence/official/**/*.xlsx
+!evidence/official/README.md
 
 # Python 暫存
 __pycache__/
@@ -58,6 +88,7 @@ __pycache__/
 .DS_Store
 
 # 暫存 / 備份
+tmp/
 *.tmp
 *.bak
 *.swp
