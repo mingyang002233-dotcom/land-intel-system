@@ -1,0 +1,47 @@
+# Official evidence manifest for land-intel-system.
+# Keep source PDFs/XLSX files on this machine; do not commit large evidence attachments.
+
+version: 1
+updated_at: "2026-05-31"
+policy: "Official land evidence only. Use land-authority sources for cadastral, replot, expropriation, and old/new land-number decisions."
+
+items:
+  - id: linkou_gongyi_allocation
+    title: "新北市林口工一市地重劃前後土地分配清冊"
+    authority: "新北市政府地政局"
+    source_url: "https://www.land.ntpc.gov.tw/News.aspx?n=9765&sms=9439"
+    local_files:
+      - "linkou_gongyi/linkou_gongyi_allocation_1.pdf"
+      - "linkou_gongyi/linkou_gongyi_allocation_2.pdf"
+      - "linkou_gongyi/linkou_gongyi_allocation_3.pdf"
+      - "linkou_gongyi/linkou_gongyi_allocation_4.pdf"
+      - "linkou_gongyi/linkou_gongyi_before_after_landno_map.pdf"
+    related_scripts:
+      - "scripts/archive_linkou_gongyi_official_allocation.py"
+    applied_status: "applied"
+    db_effect: "Archived matched old parcels in land_master as archived_expropriated_replot; preserved rows for old/new parcel comparison."
+    notes: "Source files were moved from tmp/official_lk to evidence/official/linkou_gongyi on 2026-05-31."
+
+  - id: taoyuan_zhongli_old_new_landno
+    title: "桃園市中壢區新舊地號對照表"
+    authority: "桃園市政府地政局 / 地政事務所官方資料"
+    source_url: ""
+    local_files:
+      - "taoyuan_zhongli/03_中壢區新舊地號對照表.xlsx"
+    related_scripts:
+      - "scripts/audit_official_old_new_landno.py"
+    applied_status: "partially_applied"
+    db_effect: "Used for official old/new land-number review. 2026-05-30 note/archive one-time cleanup was completed; old apply/archive scripts have been removed."
+    notes: "Keep as local official evidence. Do not infer whole-section mappings without row-level matches; use current read-only audit tooling for future checks."
+
+  - id: taoyuan_luzhu_old_new_landno
+    title: "桃園市蘆竹區新舊地號對照表"
+    authority: "桃園市政府地政局 / 地政事務所官方資料"
+    source_url: "https://land.tycg.gov.tw/News_Content.aspx?n=4116&s=1007356"
+    local_files:
+      - "taoyuan_luzhu/05_蘆竹區新舊地號對照表.xlsx"
+    related_scripts:
+      - "scripts/audit_official_old_new_landno.py"
+    applied_status: "dry_run_only"
+    db_effect: "Downloaded on 2026-06-04 for row-level 南崁下段(0030) old/new land-number review against the clean rebuild DB. No DB write has been applied."
+    notes: "Classify as official old/new land-number evidence. 南崁下段 maps to multiple new sections; never infer a whole-section mapping."
