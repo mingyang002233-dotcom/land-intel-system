@@ -29,15 +29,18 @@ download_realprice.py
 import argparse
 import re
 import ssl
+import sqlite3
 import sys
 import time
 import urllib.request
 import urllib.error
 from datetime import date
 from pathlib import Path
+from zipfile import ZipFile
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BASE_URL = 'https://plvr.land.moi.gov.tw'
+DB_PATH = PROJECT_ROOT / 'db' / 'land_intel.db'
 
 _SSL_CTX = ssl.create_default_context()
 _SSL_CTX.check_hostname = False
@@ -63,6 +66,33 @@ def season_zip_path(season: str) -> Path:
 def monthly_zip_path(period: str) -> Path:
     """20260501 → csv/monthly/2026/20260501_all.zip"""
     return PROJECT_ROOT / 'csv' / 'monthly' / period[:4] / f'{period}_all.zip'
+
+
+def season_extract_dir(season: str) -> Path:
+    """114S1 → csv/history/114/114S1/"""
+    roc_year = season[:3]
+    return PROJECT_ROOT / 'csv' / 'history' / roc_year / season
+
+
+def monthly_extract_dir(period: str) -> Path:
+    """20260501 → csv/monthly/2026/20260501/"""
+    return PROJECT_ROOT / 'csv' / 'monthly' / period[:4] / period
+
+
+def period_imported_in_db(period: str) -> bool:
+    """Check SQL import trace so cleanup of old ZIP/CSV does not trigger re-download."""
+    if not DB_PATH.exists():
+        return False
+    like_prefix = f'csv/monthly/{period[:4]}/{period}/%'
+    try:
+        with sqlite3.connect(str(DB_PATH)) as conn:
+            row = conn.execute(
+                'SELECT 1 FROM import_logs WHERE source_file LIKE ? LIMIT 1',
+                (like_prefix,),
+            ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
 
 
 # ── 官方可用季別清單（從 DownloadSeason_ajax_list 取得）──────
@@ -147,15 +177,55 @@ def _download(url: str, out_path: Path, label: str, dry_run: bool) -> bool:
         return False
 
 
+def _has_csvs(path: Path) -> bool:
+    return path.exists() and path.is_dir() and any(path.glob('*.csv'))
+
+
+def extract_zip(zip_path: Path, out_dir: Path, label: str, dry_run: bool) -> bool:
+    if _has_csvs(out_dir):
+        print(f'  [skip] {label} 已解壓：{out_dir}')
+        return True
+    if dry_run:
+        print(f'  [dry]  解壓 {label}')
+        print(f'         ZIP: {zip_path}')
+        print(f'         → {out_dir}')
+        return True
+    if not zip_path.exists():
+        print(f'  [skip] {label} 尚未下載 ZIP：{zip_path.name}')
+        return False
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f'  解壓 {label} ...', end=' ', flush=True)
+    t0 = time.perf_counter()
+    try:
+        with ZipFile(zip_path) as zf:
+            zf.extractall(out_dir)
+        elapsed = time.perf_counter() - t0
+        csv_count = len(list(out_dir.glob('*.csv')))
+        print(f'OK ({csv_count} CSV, {elapsed:.1f}s)')
+        return True
+    except Exception as e:
+        print(f'FAIL ({e})')
+        return False
+
+
 def download_season(season: str, dry_run: bool = False) -> bool:
     season = season.upper()
     url = f'{BASE_URL}/DownloadSeason?season={season}&type=zip&fileName=lvr_landcsv.zip'
-    return _download(url, season_zip_path(season), season, dry_run)
+    zip_path = season_zip_path(season)
+    ok = _download(url, zip_path, season, dry_run)
+    if not ok:
+        return False
+    return extract_zip(zip_path, season_extract_dir(season), season, dry_run)
 
 
 def download_period(period: str, dry_run: bool = False) -> bool:
     url = f'{BASE_URL}/DownloadHistory?fileName={period}'
-    return _download(url, monthly_zip_path(period), period, dry_run)
+    zip_path = monthly_zip_path(period)
+    ok = _download(url, zip_path, period, dry_run)
+    if not ok:
+        return False
+    return extract_zip(zip_path, monthly_extract_dir(period), period, dry_run)
 
 
 # ── 列表 ─────────────────────────────────────────────────────
@@ -221,13 +291,24 @@ def main():
 
     # 增量
     if args.period:
+        available_periods = None
         for p in args.period:
             if p.lower() == 'auto':
-                available = fetch_available_periods()
-                for ap in available:
+                if available_periods is None:
+                    available_periods = fetch_available_periods()
+                for ap in available_periods:
+                    if period_imported_in_db(ap):
+                        print(f'  [skip] {ap} DB 已有匯入紀錄')
+                        continue
                     if not monthly_zip_path(ap).exists() and ap not in period_targets:
                         period_targets.append(ap)
             else:
+                if available_periods is None:
+                    available_periods = fetch_available_periods()
+                if available_periods and p not in available_periods:
+                    latest = max(available_periods)
+                    print(f'  [skip] {p} 官方清單尚未提供（目前最新：{latest}）')
+                    continue
                 if p not in period_targets:
                     period_targets.append(p)
 

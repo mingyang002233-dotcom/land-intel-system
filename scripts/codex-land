@@ -1,0 +1,30 @@
+#!/usr/bin/env zsh
+set -euo pipefail
+
+PROJECT_ROOT="/Users/xiaomingyang/projects/land-intel-system"
+cd "$PROJECT_ROOT"
+
+echo "LAND AI Bootstrap"
+echo "mode: Codex CLI"
+echo
+echo "Checklist"
+echo "1. Read docs/system_current_state.md"
+echo "2. Read docs/development_rules.md"
+echo "3. Read docs/REALPRICE_UPDATE_RUNBOOK.md if task touches realprice updates or schedule"
+echo "4. Read ~/.codex/skills/* if task touches routing, DB, pipeline, or Telegram"
+echo "5. Check git status before editing"
+echo
+echo "Current State Sections"
+rg -n '^## ' docs/system_current_state.md || true
+echo
+echo "Git Status"
+git status --short
+echo
+if [[ -n "$(git status --short)" ]]; then
+  echo "Warning: working tree has uncommitted changes."
+else
+  echo "Working tree is clean."
+fi
+echo
+echo "Launching Codex CLI..."
+exec codex

@@ -24,10 +24,13 @@ SOCIAL_ROOT = PROJECT_ROOT / 'outputs' / 'social'
 REVIEW_ROOT = SOCIAL_ROOT / 'review_queue'
 WEEKLY_ROOT = SOCIAL_ROOT / 'weekly_report'
 
+CORE_BUCKETS = ['建地', '農地', '區段徵收', '市地重劃']
+
 TOPIC_KEYWORDS = [
-    '區段徵收', '市地重劃', '自辦重劃', '補償費', '抵價地', '配地',
-    '土增稅', '都市計畫', '捷運', '高鐵', '台鐵', '科學園區',
-    '南科', '竹科', '中科', '建商布局', '大型土地開發', '土地開發',
+    '建地', '建築用地', '住宅區', '商業區', '使用分區',
+    '農地', '農業用地', '特定農業區', '農地變建地', '農地工廠',
+    '區段徵收', '補償費', '抵價地', '配地', '聽證',
+    '市地重劃', '自辦重劃', '重劃會', '負擔比例', '分配草案',
 ]
 
 REGIONS = [
@@ -36,6 +39,13 @@ REGIONS = [
     '宜蘭', '花蓮', '台東', '臺東', '基隆', '大園', '青埔', '南科',
     '永康', '學甲', '神岡', '社子島', '航空城',
 ]
+
+CONTENT_ANGLES = {
+    '建地': '建地/分區/開發條件懶人包',
+    '農地': '農地使用限制與常見誤區提醒',
+    '區段徵收': '區段徵收流程、補償與抵價地圖解',
+    '市地重劃': '市地重劃流程、負擔與分配重點',
+}
 
 
 def _date_range(end_date: date, days: int = 7) -> list[date]:
@@ -96,6 +106,32 @@ def _count_hits(items: list[dict], keywords: list[str]) -> Counter:
     return c
 
 
+def _count_buckets(items: list[dict]) -> Counter:
+    c = Counter()
+    for item in items:
+        bucket = item.get('bucket') or '未分類'
+        c[bucket] += 1
+    return c
+
+
+def _content_topic_lines(items: list[dict]) -> list[str]:
+    bucket_hits = _count_buckets(items)
+    lines = []
+    for bucket, count in bucket_hits.most_common():
+        if bucket not in CORE_BUCKETS:
+            continue
+        bucket_items = [item for item in items if (item.get('bucket') or '') == bucket]
+        keyword_hits = _count_hits(bucket_items, TOPIC_KEYWORDS)
+        angle = CONTENT_ANGLES.get(bucket, '土地新聞圖文題材')
+        related = [
+            kw for kw, _ in keyword_hits.most_common(8)
+            if kw == bucket or kw in TOPIC_KEYWORDS
+        ][:4]
+        related_text = '、'.join(related) if related else bucket
+        lines.append(f'- {bucket}：{count} 則｜建議圖文：{angle}｜關鍵字：{related_text}')
+    return lines or ['（本週四大主題候選不足）']
+
+
 def _fmt_item_txt(item: dict, idx: int) -> str:
     return '\n'.join([
         f'{idx}. {item.get("title", "")}',
@@ -142,18 +178,23 @@ def _render_txt(report_date: date, items: list[dict]) -> str:
         f'資料期間：最近 7 天每日候選池',
         f'候選總數：{len(items)}',
         '',
-        '一、上週最值得發的土地新聞',
+        '一、上週熱門新聞話題（FB/IG 題材）',
+    ]
+    lines += _content_topic_lines(items)
+    lines += [
+        '',
+        '二、上週最值得發的土地新聞',
     ]
     lines += [_fmt_item_txt(item, i) for i, item in enumerate(top, 1)]
-    lines += ['', '二、上週高分候選新聞']
+    lines += ['', '三、上週高分候選新聞']
     lines += [_fmt_item_txt(item, i) for i, item in enumerate(high, 1)]
-    lines += ['', '三、上週熱門土地開發關鍵字']
+    lines += ['', '四、上週熱門土地關鍵字']
     lines += [f'{i}. {k}：{v} 次' for i, (k, v) in enumerate(kw, 1)] or ['（無）']
-    lines += ['', '四、上週熱門區域／縣市']
+    lines += ['', '五、上週熱門區域／縣市']
     lines += [f'{i}. {k}：{v} 次' for i, (k, v) in enumerate(regions, 1)] or ['（無）']
-    lines += ['', '五、上週主要題材']
-    topic_hits = _count_hits(items, TOPIC_KEYWORDS)
-    lines += [f'- {k}：{topic_hits.get(k, 0)}' for k in TOPIC_KEYWORDS]
+    lines += ['', '六、四大主題命中數']
+    bucket_hits = _count_buckets(items)
+    lines += [f'- {k}：{bucket_hits.get(k, 0)}' for k in CORE_BUCKETS]
     return '\n'.join(lines)
 
 
@@ -163,14 +204,16 @@ def _render_html(report_date: date, items: list[dict]) -> str:
     high = sorted_items[:10]
     kw = _count_hits(items, TOPIC_KEYWORDS).most_common(12)
     regions = _count_hits(items, REGIONS).most_common(10)
-    topic_hits = _count_hits(items, TOPIC_KEYWORDS)
+    bucket_hits = _count_buckets(items)
+    content_html = ''.join(
+        f'<li>{html.escape(line[2:] if line.startswith("- ") else line)}</li>'
+        for line in _content_topic_lines(items)
+    )
 
     top_html = ''.join(_html_item(item, i) for i, item in enumerate(top, 1))
     high_html = ''.join(_html_item(item, i) for i, item in enumerate(high, 1))
     kw_html = ''.join(f'<li>{html.escape(k)}：{v} 次</li>' for k, v in kw) or '<li>無</li>'
     region_html = ''.join(f'<li>{html.escape(k)}：{v} 次</li>' for k, v in regions) or '<li>無</li>'
-    topic_html = ''.join(f'<li>{html.escape(k)}：{topic_hits.get(k, 0)}</li>' for k in TOPIC_KEYWORDS)
-
     return f'''<!doctype html>
 <html lang="zh-Hant">
 <head>
@@ -199,7 +242,10 @@ def _render_html(report_date: date, items: list[dict]) -> str:
   <h1>老蕭 LAND 土地新聞週報</h1>
   <div class="meta">週報日期：{report_date.isoformat()}｜資料來源：最近 7 天每日候選池｜候選總數：{len(items)}</div>
 
-  <h2>上週最值得發的土地新聞</h2>
+      <h2>上週熱門新聞話題（FB/IG 題材）</h2>
+      <ul>{content_html}</ul>
+
+      <h2>上週最值得發的土地新聞</h2>
   {top_html}
 
   <h2>上週高分候選新聞</h2>
@@ -207,7 +253,7 @@ def _render_html(report_date: date, items: list[dict]) -> str:
 
   <div class="grid">
     <section class="box">
-      <h2>熱門土地開發關鍵字</h2>
+      <h2>熱門土地關鍵字</h2>
       <ol>{kw_html}</ol>
     </section>
     <section class="box">
@@ -216,8 +262,8 @@ def _render_html(report_date: date, items: list[dict]) -> str:
     </section>
   </div>
 
-  <h2>主要題材</h2>
-  <ul>{topic_html}</ul>
+  <h2>四大主題命中數</h2>
+  <ul>{''.join(f'<li>{html.escape(k)}：{bucket_hits.get(k, 0)}</li>' for k in CORE_BUCKETS)}</ul>
 </main>
 </body>
 </html>

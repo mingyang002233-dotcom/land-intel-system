@@ -34,7 +34,7 @@ from openpyxl.styles import PatternFill
 from openpyxl.utils import get_column_letter
 
 # ── 路徑 ─────────────────────────────────────────────────────────
-DB_PATH     = Path("data/database/land_master.db")
+DB_PATH     = Path("data/database/land_master.db")  # Layer 1 主清冊主權層
 MASTER_TMPL = Path("/Users/xiaomingyang/Desktop/excel土地資料維護/最新完成版/老蕭LAND_MASTER.xlsx")
 OUT_DIR     = Path("/Users/xiaomingyang/Desktop/excel土地資料維護/終極版/戰情室輸出")
 
@@ -118,7 +118,7 @@ print("讀取 land_master…")
 conn = sqlite3.connect(str(DB_PATH))
 extra_cols = [c for c in ['realprice_match_status'] if c not in DB_COLS]
 df = pd.read_sql(
-    f"SELECT {', '.join(DB_COLS + extra_cols)} FROM land_master ORDER BY id",
+    f"SELECT {', '.join(DB_COLS + extra_cols)} FROM land_master_active ORDER BY id",
     conn
 )
 conn.close()

@@ -131,12 +131,14 @@ def main() -> int:
             [py, "scripts/query_identity_candidates.py", "--limit", "1"],
             {0},
             ["身份候選待確認查詢"],
+            requires_path="data/database/land_master.db",
         ),
         Check(
             "Official Linkou Gongyi evidence dry-run",
             [py, "scripts/archive_linkou_gongyi_official_allocation.py", "--no-log"],
             {0},
             ["land_master.db：未寫入"],
+            requires_path="data/database/land_master.db",
         ),
         Check(
             "Dashboard renders",
@@ -149,6 +151,7 @@ def main() -> int:
             [py, "scripts/backup_policy_audit.py"],
             {0},
             ["LAND Backup Policy Audit", "summary:"],
+            requires_path="data/database/land_master.db",
         ),
     ]
     results = [run_check(check) for check in checks]
