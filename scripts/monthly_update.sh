@@ -1,7 +1,7 @@
 #!/bin/bash
 # monthly_update.sh
-# LAND 系統每月自動更新腳本。
-# 由 launchd 在每月 2/12/22 號 08:30 觸發，也可手動執行。
+# LAND 系統實價登錄旬更腳本。
+# 由 launchd 在官方發布日 1/11/21 下午先試，2/12/22 與 3/13/23 早上補試。
 
 set -euo pipefail
 
@@ -21,11 +21,15 @@ if [ "${LAND_FORCE_UPDATE:-0}" != "1" ]; then
   set -e
   case "$GUARD_STATUS" in
     0)
-      echo "[monthly_update] 本期已完成，跳過月更新。若要強制執行，設定 LAND_FORCE_UPDATE=1。"
+      echo "[monthly_update] 本期已完成，跳過旬更。若要強制執行，設定 LAND_FORCE_UPDATE=1。"
       exit 0
       ;;
     2)
-      echo "[monthly_update] 本期尚未完成，開始月更新。"
+      echo "[monthly_update] 本期尚未完成，開始旬更。"
+      ;;
+    3)
+      echo "[monthly_update] 官方尚未釋出本期期別，只做輕量檢查後停止。"
+      exit 0
       ;;
     *)
       echo "[monthly_update] 補跑檢查失敗，停止執行。status=$GUARD_STATUS"
@@ -46,7 +50,7 @@ trap notify_failure EXIT
 # ── 執行並同時輸出到終端與 log ──────────────────────
 {
   echo "======================================================"
-  echo "  LAND 月更新 開始：$(date '+%Y-%m-%d %H:%M:%S')"
+  echo "  LAND 實價旬更 開始：$(date '+%Y-%m-%d %H:%M:%S')"
   echo "======================================================"
 
   # Step 1: 下載新期別
@@ -79,7 +83,7 @@ trap notify_failure EXIT
 
   # Step 3: 更新覆蓋狀態紀錄
   echo "[Step 3] 檢查更新覆蓋狀態並寫入 update_history"
-  "$PYTHON" scripts/check_update_schedule.py
+  "$PYTHON" scripts/check_update_schedule.py --record
   echo ""
 
   # Step 4: Telegram 通知
@@ -87,23 +91,44 @@ trap notify_failure EXIT
   "$PYTHON" scripts/notify_update.py
   echo ""
 
-  # Step 5: 591 土地情報收集 + 情報摘要推播
-  echo "[Step 5] 591 土地情報收集"
+  # Step 5: 最新期別實價熱度成交提醒（含地段地號）
+  echo "[Step 5] 最新期別實價熱度成交提醒"
+  "$PYTHON" scripts/realprice_heat_alert.py --push
+  echo ""
+
+  # Step 6: 官方人工查詢站主力行政區補抓（UI 與 CSV 不同步時的快速市場層）
+  echo "[Step 6] 官方人工查詢站主力行政區補抓"
+  "$PYTHON" scripts/official_realprice_ui_snapshot.py --apply
+  echo ""
+
+  # Step 7: 主清冊 × 實價登錄電傳決策清單（正式人工入口）
+  echo "[Step 7] 主清冊實價電傳決策清單"
+  "$PYTHON" scripts/import_master_address_followups.py --apply
+  "$PYTHON" scripts/reconcile_address_followups_with_transcripts.py --apply
+  "$PYTHON" scripts/update_address_followup_realprice_tracking.py --apply
+  "$PYTHON" scripts/export_realprice_transcript_workorder.py --copy-human-queue
+  "$PYTHON" scripts/validate_realprice_transcript_workorder.py
+  "$PYTHON" scripts/import_realprice_transcript_decisions.py \
+    "/Users/xiaomingyang/Desktop/人工資料處理區/待人工處理/實價登錄命中主清冊_電傳決策_日期修正版_$(date +%Y%m%d).xlsx"
+  echo ""
+
+  # Step 8: 591 土地情報收集 + 情報摘要推播
+  echo "[Step 8] 591 土地情報收集"
   "$PYTHON" scripts/intel_591.py scrape
   "$PYTHON" scripts/intel_591.py snapshot
   echo ""
 
-  echo "[Step 5b] 土地情報摘要推播"
+  echo "[Step 8b] 土地情報摘要推播"
   "$PYTHON" scripts/telegram_summary.py
   echo ""
 
-  # Step 6: 實價雷達推播（僅 S/A 級）
-  echo "[Step 6] 實價異常成交雷達推播"
+  # Step 9: 實價雷達推播（僅 S/A 級）
+  echo "[Step 9] 實價異常成交雷達推播"
   "$PYTHON" scripts/radar.py anomaly --push
   echo ""
 
-  # Step 7: 只讀健康檢查（失敗只記錄，不中斷已完成流程）
-  echo "[Step 7] 系統健康檢查"
+  # Step 10: 只讀健康檢查（失敗只記錄，不中斷已完成流程）
+  echo "[Step 10] 系統健康檢查"
   if python3 scripts/system_health.py; then
     echo "[健康檢查] OK"
   else
@@ -111,13 +136,13 @@ trap notify_failure EXIT
   fi
   echo ""
 
-  # Step 8: 寫入本期成功標記，供開機/登入後補跑判斷使用
-  echo "[Step 8] 寫入月更新成功標記"
+  # Step 11: 寫入本期成功標記，供後續補跑判斷使用
+  echo "[Step 11] 寫入旬更成功標記"
   "$PYTHON" scripts/monthly_update_guard.py --mark-success
   echo ""
 
   echo "======================================================"
-  echo "  LAND 月更新 完成：$(date '+%Y-%m-%d %H:%M:%S')"
+  echo "  LAND 實價旬更 完成：$(date '+%Y-%m-%d %H:%M:%S')"
   echo "======================================================"
 
 } 2>&1 | tee "$LOG_FILE"

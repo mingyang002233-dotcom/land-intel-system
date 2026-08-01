@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 process_land_transcripts.py  v5.2
-電傳 YAML → 解析 → 更新 SQLite land_master.db → 同步主清冊 Excel
+電傳 YAML → 解析 → 更新 SQLite land_master.db
 
 用法：
   python3 scripts/process_land_transcripts.py             # 正式執行
@@ -35,12 +35,15 @@ YAML 格式（最小範例）：
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 
 import yaml
@@ -51,24 +54,6 @@ DB_PATH      = PROJECT_ROOT / 'data' / 'database' / 'land_master.db'
 INBOX_DIR    = PROJECT_ROOT / '電傳解析'
 DONE_DIR     = Path('/Users/xiaomingyang/Desktop/excel土地資料維護/電傳已完成')
 ERROR_DIR    = Path('/Users/xiaomingyang/Desktop/excel土地資料維護/電傳錯誤')
-EXCEL_DIR    = Path('/Users/xiaomingyang/Desktop/excel土地資料維護')
-EXCEL_MASTER = EXCEL_DIR / '最新完成版' / '老蕭LAND_MASTER.xlsx'
-
-# Excel 欄位索引（0-based），與主清冊 27 欄定版一致
-# AB–AF（col 27–31）為系統判定欄位，只存在於 TEST 階段直至正式驗收
-_XC = {
-    '更新日期': 0, '分區': 1, '位置': 2, '縣市': 3, '地區': 4,
-    '地段': 5, '小段': 6, '地號': 7, '公告現值': 8, '次序': 9, '登記日期': 10,
-    '登記原因': 11, '發生日期': 12, '所有權人': 13,
-    '統一編號（遮罩）': 14, '統一編號（完整）': 15, '郵遞區號': 16,
-    '住址': 17, '已售出': 18, '分母': 19, '分子': 20,
-    '持分': 21, '持分坪數': 22, '土地總坪數': 23, '權利範圍': 24, '備註': 25, '電話': 26,
-    # ── 系統判定欄位（AB–AF）──
-    '系統處理狀態': 27, '系統處理備註': 28, '系統來源': 29,
-    '系統更新時間': 30, '系統批次ID': 31,
-}
-# 系統欄位只在 EXCEL_HAS_SYS_COLS=True 時寫入（TEST 驗收後正式加欄頭再啟用）
-EXCEL_HAS_SYS_COLS = True
 
 # ── 共有人名單差異比對 ──────────────────────────────────────────────────────────
 
@@ -96,11 +81,116 @@ def _owner_id(rec: dict) -> str:
 
 
 def _share_str(rec: dict) -> str:
-    n = str(rec.get('share_numer') or '').strip()
-    d = str(rec.get('share_denom') or '').strip()
+    def clean(v) -> str:
+        s = str(v or '').strip()
+        return s[:-2] if s.endswith('.0') else s
+
+    n = clean(rec.get('share_numer'))
+    d = clean(rec.get('share_denom'))
     if n and d:
         return f'{n}/{d}'
     return ''
+
+
+def _share_fraction(rec: dict) -> Fraction | None:
+    n = str(rec.get('share_numer') or '').strip()
+    d = str(rec.get('share_denom') or '').strip()
+    if not n or not d:
+        return None
+    try:
+        numerator = Fraction(n)
+        denominator = Fraction(d)
+        if denominator == 0:
+            return None
+        return numerator / denominator
+    except Exception:
+        return None
+
+
+def _owner_id_quality(rec: dict) -> str:
+    full = str(rec.get('owner_id_full') or '').strip()
+    masked = str(rec.get('owner_id_masked') or '').strip()
+    if full:
+        return '完整身分證'
+    if masked:
+        return '遮罩身分證'
+    return '姓名'
+
+
+def _is_blank(v) -> bool:
+    return v is None or str(v).strip() == ''
+
+
+def _masked_id_quality(v) -> int:
+    """
+    身分證遮罩品質分數。
+    foundi/電傳常見格式如 H220*****6；舊 Excel 可能只有 H2206。
+    分數只作比對輔助，不作身份驗證；補空白流程不得升級/覆蓋既有遮罩。
+    """
+    s = str(v or '').strip().upper()
+    if not s:
+        return 0
+    if re.match(r'^[A-Z][12]\d{2}\*+\d$', s):
+        return 3
+    if '*' in s:
+        return 2
+    return 1
+
+
+def _masked_id_compatible(a, b) -> bool:
+    """遮罩 ID 相容：只比對雙方都有露出的字元。"""
+    sa = str(a or '').strip().upper()
+    sb = str(b or '').strip().upper()
+    if not sa or not sb:
+        return False
+    max_len = max(len(sa), len(sb))
+    sa = sa.ljust(max_len, '*')
+    sb = sb.ljust(max_len, '*')
+    compared = 0
+    for ca, cb in zip(sa, sb):
+        if ca == '*' or cb == '*':
+            continue
+        compared += 1
+        if ca != cb:
+            return False
+    return compared >= 3
+
+
+def _owner_list_guard(new_recs: list[dict], old_recs: list[dict]) -> tuple[bool, str]:
+    """
+    寫入主清冊狀態前的共有人完整性檢查。
+    回傳 (allow_mutation, reason)。False 時只補 SQLite 事件，不標售、不更新 Excel。
+    """
+    if not new_recs:
+        return False, '電傳沒有共有人名單'
+
+    ids = [_owner_id(r) for r in new_recs]
+    if any(i in ('NAME:', 'ID:') for i in ids):
+        return False, '電傳共有人缺少姓名/身分識別'
+    if len(ids) != len(set(ids)):
+        return False, '電傳共有人身分識別重複，可能非完整名單'
+
+    missing_share = [r for r in new_recs if _share_fraction(r) is None]
+    if missing_share:
+        names = '、'.join((r.get('owner_name') or '未命名') for r in missing_share[:3])
+        return False, f'電傳持分不完整：{names}'
+
+    share_sum = sum((_share_fraction(r) or Fraction(0)) for r in new_recs)
+    if share_sum != 1:
+        return False, f'電傳持分合計={share_sum}，非完整所有權 1/1'
+
+    if not old_recs:
+        return True, '新地號，電傳共有人與持分完整'
+
+    weak_ids = [r for r in new_recs if _owner_id_quality(r) == '姓名']
+    diff = diff_owners(new_recs, old_recs)
+    if diff['disappeared'] and weak_ids and len(old_recs) > 1:
+        return False, '多共有人案且電傳缺少身分證/遮罩，避免誤標消失地主已售'
+
+    return True, (
+        f'共有人檢查通過：舊{len(old_recs)}人 / 新{len(new_recs)}人，'
+        f'新增{len(diff["added"])}、消失{len(diff["disappeared"])}、持分異動{len(diff["share_changed"])}'
+    )
 
 
 def diff_owners(new_recs: list[dict], old_recs: list[dict]) -> dict:
@@ -180,30 +270,52 @@ def _compute_sold_mark_permission(records: list[dict], cur) -> dict:
 
         # DB 現有 is_sold=0 記錄的最新登記日期
         rows = cur.execute(
-            "SELECT reg_date FROM land_master "
-            "WHERE land_match_key=? AND is_sold=0 LIMIT 200",
+            """SELECT reg_date, owner_name, owner_id_masked, owner_id_full,
+                      share_numer, share_denom
+               FROM land_master
+               WHERE land_match_key=? AND is_sold=0
+               LIMIT 200""",
             (lmk,)
         ).fetchall()
         db_count  = len(rows)
-        db_dates  = [_parse_roc_date(r[0]) for r in rows if r[0]]
+        old_recs = [
+            {
+                'reg_date': r[0],
+                'owner_name': r[1],
+                'owner_id_masked': r[2],
+                'owner_id_full': r[3],
+                'share_numer': str(r[4] or ''),
+                'share_denom': str(r[5] or ''),
+            }
+            for r in rows
+        ]
+        db_dates  = [_parse_roc_date(r['reg_date']) for r in old_recs if r.get('reg_date')]
         db_dates  = [d for d in db_dates if d]
         db_best   = max(db_dates) if db_dates else None
 
         if db_count == 0:
-            allow      = True
-            reason     = '新地號（DB無資料）'
-            sys_status = '正常'
-            sys_note   = '新地號首次匯入'
+            guard_ok, guard_reason = _owner_list_guard(recs, [])
+            allow      = guard_ok
+            reason     = f'新地號（DB無資料）；{guard_reason}'
+            sys_status = '正常' if guard_ok else '待人工確認'
+            sys_note   = '新地號首次匯入' if guard_ok else f'共有人檢查未通過：{guard_reason}'
         elif yaml_best is None:
             allow      = True
             reason     = '電傳無登記日期，寧放不擋'
             sys_status = '待人工確認'
             sys_note   = '電傳缺少登記日期，系統無法比對新舊，請人工確認'
+        elif db_best is None:
+            guard_ok, guard_reason = _owner_list_guard(recs, old_recs)
+            allow      = guard_ok
+            reason     = f'DB既有資料缺登記日期，電傳有日期 {yaml_best}；{guard_reason}'
+            sys_status = '正常' if guard_ok else '待人工確認'
+            sys_note   = 'DB原缺登記日期，依本次完整電傳更新主清冊狀態' if guard_ok else f'DB原缺登記日期，但共有人檢查未通過：{guard_reason}'
         elif yaml_best > db_best:
-            allow      = True
-            reason     = f'新電傳 {yaml_best} > DB最新 {db_best}'
-            sys_status = '正常'
-            sys_note   = ''
+            guard_ok, guard_reason = _owner_list_guard(recs, old_recs)
+            allow      = guard_ok
+            reason     = f'新電傳 {yaml_best} > DB最新 {db_best}；{guard_reason}'
+            sys_status = '正常' if guard_ok else '待人工確認'
+            sys_note   = '' if guard_ok else f'共有人檢查未通過：{guard_reason}'
         elif yaml_best == db_best:
             allow      = False
             reason     = f'同日事件 {yaml_best}，不標已售'
@@ -329,7 +441,7 @@ def _parse_land_id_str(s: str) -> tuple:
     sec_part = rest[:lno_m.start()].strip()
 
     # 若地段名含小段，例如「國際段一小段」→ section=國際段, sub=一小段
-    sub_m = re.search(r'^(.+段)(.+小段)$', sec_part)
+    sub_m = re.search(r'^(.+?段)(.+小段)$', sec_part)
     if sub_m:
         section, sub_section = sub_m.group(1), sub_m.group(2)
     else:
@@ -352,7 +464,12 @@ def _parse_fraction(s) -> tuple:
     """'100分之28' → ('28', '100')  (numer, denom)"""
     if not s:
         return '', ''
-    m = re.match(r'(\d+)分之(\d+)', str(s).strip())
+    text = str(s).strip()
+    text = text.translate(str.maketrans('０１２３４５６７８９', '0123456789'))
+    if text in ('全', '全部'):
+        return '1', '1'
+    text = text.replace('全部', '')
+    m = re.search(r'(\d+)\s*分之\s*(\d+)', text)
     if m:
         return m.group(2), m.group(1)
     return '', ''
@@ -366,6 +483,18 @@ def _parse_numeric_value(s) -> 'float | None':
         return float(re.search(r'\d+(?:\.\d+)?', str(s).replace(',', '')).group())
     except (AttributeError, ValueError):
         return None
+
+
+def _blank_to_none(v):
+    if v is None:
+        return None
+    if isinstance(v, list):
+        cleaned = [str(x).strip() for x in v if str(x).strip() not in ('', '(空白)', '（空白）')]
+        return json.dumps(cleaned, ensure_ascii=False) if cleaned else None
+    s = str(v).strip()
+    if s in ('', '(空白)', '（空白）'):
+        return None
+    return s
 
 
 def _sqm_to_ping(s) -> 'float | None':
@@ -398,6 +527,10 @@ def parse_raw_registry(data: dict) -> list[dict]:
 
     ann_val        = _parse_numeric_value(biao.get('公告土地現值'))
     total_area_ping = _sqm_to_ping(biao.get('面積'))
+    land_reg_reason = str(biao.get('登記原因') or '').strip()
+    land_reg_date = _parse_roc_date(biao.get('登記日期'))
+    query_time_parts = str(biao.get('查詢時間') or '').split()
+    query_time = _parse_roc_date(query_time_parts[0]) if query_time_parts else ''
 
     norm_sec = normalize_section(section)
     norm_no  = normalize_land_no(land_no)
@@ -417,6 +550,7 @@ def parse_raw_registry(data: dict) -> list[dict]:
         reg_reason = str(owner_data.get('登記原因') or '').strip()
         cause_date = _parse_roc_date(owner_data.get('原因發生日期'))
         warrant_no = str(owner_data.get('權狀字號') or '').strip()
+        declared_land_value = _parse_numeric_value(owner_data.get('當期申報地價'))
 
         addr_raw   = str(owner_data.get('地址') or '').strip()
         address    = '' if addr_raw in ('(圖)', '（圖）') else addr_raw
@@ -451,7 +585,25 @@ def parse_raw_registry(data: dict) -> list[dict]:
             'phone':              None,
             'share_numer':        numer or None,
             'share_denom':        denom or None,
-            'note':               warrant_no or None,
+            'ownership_range':     share_str or None,
+            'note':               None,
+            'warrant_no':         warrant_no or None,
+            'land_use_zone':       _blank_to_none(biao.get('使用分區')),
+            'land_use_category':   _blank_to_none(biao.get('使用地類別')),
+            'announced_land_price': _parse_numeric_value(biao.get('公告地價')),
+            'announced_land_price_ym': _blank_to_none(biao.get('公告地價年月')),
+            'announced_value_ym':  _blank_to_none(biao.get('公告現值年月')),
+            'land_mark_reg_reason': land_reg_reason or None,
+            'land_mark_reg_date':  land_reg_date or None,
+            'transcript_query_time': _blank_to_none(biao.get('查詢時間')),
+            'land_other_notes':    _blank_to_none(biao.get('其他登記事項')),
+            'land_value_notes':    _blank_to_none(biao.get('地價備註事項')),
+            'building_numbers':    _blank_to_none(biao.get('地上建物建號')),
+            'owner_other_notes':   _blank_to_none(owner_data.get('其他登記事項')),
+            'previous_transfer_value_json': json.dumps(owner_data.get('前次移轉現值或原規定地價'), ensure_ascii=False) if owner_data.get('前次移轉現值或原規定地價') else None,
+            'declared_land_value': declared_land_value,
+            'declared_land_value_ym': _blank_to_none(owner_data.get('當期申報地價年月')),
+            'source_file':         None,
             'normalized_section': norm_sec,
             'normalized_land_no': norm_no,
             'land_match_key':     lmk,
@@ -552,7 +704,25 @@ def parse_transcript(path: Path) -> list[dict]:
             'phone':             phone or None,
             'share_numer':       share_numer or None,
             'share_denom':       share_denom or None,
+            'ownership_range':    f'{share_numer}/{share_denom}' if share_numer and share_denom else None,
             'note':              note or None,
+            'warrant_no':         str(owner_data.get('權狀字號') or '').strip() or None,
+            'land_use_zone':      None,
+            'land_use_category':  None,
+            'announced_land_price': None,
+            'announced_land_price_ym': None,
+            'announced_value_ym': None,
+            'land_mark_reg_reason': None,
+            'land_mark_reg_date': None,
+            'transcript_query_time': None,
+            'land_other_notes':   None,
+            'land_value_notes':   None,
+            'building_numbers':   None,
+            'owner_other_notes':  None,
+            'previous_transfer_value_json': None,
+            'declared_land_value': None,
+            'declared_land_value_ym': None,
+            'source_file':        None,
             # Python 生成
             'normalized_section': norm_sec,
             'normalized_land_no': norm_no,
@@ -585,6 +755,38 @@ CREATE TABLE IF NOT EXISTS transcript_import_log (
 );
 """
 
+TRANSCRIPT_EXTRA_COLUMNS = {
+    'source_file': 'TEXT',
+    'land_use_zone': 'TEXT',
+    'land_use_category': 'TEXT',
+    'announced_land_price': 'REAL',
+    'announced_land_price_ym': 'TEXT',
+    'announced_value_ym': 'TEXT',
+    'land_mark_reg_reason': 'TEXT',
+    'land_mark_reg_date': 'TEXT',
+    'transcript_query_time': 'TEXT',
+    'land_other_notes': 'TEXT',
+    'land_value_notes': 'TEXT',
+    'building_numbers': 'TEXT',
+    'owner_other_notes': 'TEXT',
+    'warrant_no': 'TEXT',
+    'previous_transfer_value_json': 'TEXT',
+    'declared_land_value': 'REAL',
+    'declared_land_value_ym': 'TEXT',
+}
+
+
+def ensure_transcript_columns(con: sqlite3.Connection) -> list[str]:
+    existing = {row[1] for row in con.execute('PRAGMA table_info(land_master)').fetchall()}
+    added = []
+    for name, typ in TRANSCRIPT_EXTRA_COLUMNS.items():
+        if name not in existing:
+            con.execute(f'ALTER TABLE land_master ADD COLUMN {name} {typ}')
+            added.append(name)
+    if added:
+        con.commit()
+    return added
+
 INSERT_SQL = """
 INSERT INTO land_master (
     updated_at, city, district, section_raw, land_no_raw,
@@ -592,7 +794,14 @@ INSERT INTO land_master (
     reg_seq, reg_date, cause_date, reg_reason,
     owner_name, owner_id_masked, owner_id_full,
     postal_code, address, phone,
-    share_numer, share_denom, note,
+    share_numer, share_denom, ownership_range, note,
+    land_use_zone, land_use_category,
+    announced_land_price, announced_land_price_ym, announced_value_ym,
+    land_mark_reg_reason, land_mark_reg_date, transcript_query_time,
+    land_other_notes, land_value_notes, building_numbers,
+    owner_other_notes, warrant_no, previous_transfer_value_json,
+    declared_land_value, declared_land_value_ym,
+    source_file,
     normalized_section, normalized_land_no,
     land_match_key, owner_key, event_key,
     actual_owned_area, imported_at,
@@ -604,7 +813,14 @@ INSERT INTO land_master (
     :reg_seq, :reg_date, :cause_date, :reg_reason,
     :owner_name, :owner_id_masked, :owner_id_full,
     :postal_code, :address, :phone,
-    :share_numer, :share_denom, :note,
+    :share_numer, :share_denom, :ownership_range, :note,
+    :land_use_zone, :land_use_category,
+    :announced_land_price, :announced_land_price_ym, :announced_value_ym,
+    :land_mark_reg_reason, :land_mark_reg_date, :transcript_query_time,
+    :land_other_notes, :land_value_notes, :building_numbers,
+    :owner_other_notes, :warrant_no, :previous_transfer_value_json,
+    :declared_land_value, :declared_land_value_ym,
+    :source_file,
     :normalized_section, :normalized_land_no,
     :land_match_key, :owner_key, :event_key,
     :actual_owned_area, :imported_at,
@@ -612,6 +828,137 @@ INSERT INTO land_master (
     :sys_status, :sys_note, :sys_source, :sys_updated_at, :sys_batch_id
 )
 """
+
+
+BACKFILL_COLUMNS = [
+    'announced_value',
+    'total_area_ping',
+    'reg_seq',
+    'reg_date',
+    'cause_date',
+    'reg_reason',
+    'owner_id_masked',
+    'owner_id_full',
+    'postal_code',
+    'address',
+    'share_numer',
+    'share_denom',
+    'ownership_range',
+    'land_use_zone',
+    'land_use_category',
+    'announced_land_price',
+    'announced_land_price_ym',
+    'announced_value_ym',
+    'land_mark_reg_reason',
+    'land_mark_reg_date',
+    'transcript_query_time',
+    'land_other_notes',
+    'land_value_notes',
+    'building_numbers',
+    'owner_other_notes',
+    'warrant_no',
+    'previous_transfer_value_json',
+    'declared_land_value',
+    'declared_land_value_ym',
+    'source_file',
+    'actual_owned_area',
+]
+
+
+def _backfill_match_score(row: sqlite3.Row, rec: dict) -> int:
+    score = 0
+
+    db_seq = str(row['reg_seq'] or '').strip()
+    rec_seq = str(rec.get('reg_seq') or '').strip()
+    if db_seq and rec_seq and db_seq == rec_seq:
+        score += 50
+
+    db_full = str(row['owner_id_full'] or '').strip().upper()
+    rec_full = str(rec.get('owner_id_full') or '').strip().upper()
+    if db_full and rec_full and db_full == rec_full:
+        score += 50
+
+    if _masked_id_compatible(row['owner_id_masked'], rec.get('owner_id_masked')):
+        score += 35
+
+    db_name = str(row['owner_name'] or '').strip()
+    rec_name = str(rec.get('owner_name') or '').strip()
+    if db_name and rec_name:
+        if db_name == rec_name:
+            score += 20
+        elif '*' in rec_name or '＊' in rec_name:
+            # 電傳常為姚＊＊，不可只靠姓名成立，但可當輔助分數。
+            if db_name[:1] == rec_name[:1]:
+                score += 5
+
+    return score
+
+
+def _find_backfill_target(cur, rec: dict) -> sqlite3.Row | None:
+    cur.row_factory = sqlite3.Row
+    rows = cur.execute(
+        """SELECT id, owner_name, owner_id_masked, owner_id_full, reg_seq, reg_date,
+                  event_key, is_sold
+           FROM land_master
+           WHERE land_match_key=? AND is_sold=0
+           LIMIT 200""",
+        (rec['land_match_key'],)
+    ).fetchall()
+    ranked = [(r, _backfill_match_score(r, rec)) for r in rows]
+    ranked = [(r, s) for r, s in ranked if s >= 50]
+    if len(ranked) != 1:
+        return None
+    return ranked[0][0]
+
+
+def _collect_backfill_updates(cur, target: sqlite3.Row, rec: dict) -> dict:
+    row = cur.execute(
+        "SELECT * FROM land_master WHERE id=?",
+        (target['id'],)
+    ).fetchone()
+    updates = {}
+    row_keys = set(row.keys())
+    for col in BACKFILL_COLUMNS:
+        if col not in row_keys:
+            continue
+        new_val = rec.get(col)
+        if _is_blank(new_val):
+            continue
+        old_val = row[col]
+        if _is_blank(old_val):
+            updates[col] = new_val
+            continue
+
+    if updates:
+        updates['updated_at'] = rec['updated_at']
+        updates['sys_status'] = rec['sys_status']
+        updates['sys_source'] = rec['sys_source']
+        updates['sys_updated_at'] = rec['sys_updated_at']
+        updates['sys_batch_id'] = rec['sys_batch_id']
+        note = '電傳補齊主清冊缺漏欄位'
+        if _is_blank(row['sys_note']):
+            updates['sys_note'] = note
+    return updates
+
+
+def backfill_existing_row(cur, rec: dict, dry_run: bool, filename: str = '') -> tuple[bool, list[str]]:
+    target = _find_backfill_target(cur, rec)
+    if target is None:
+        return False, []
+
+    updates = _collect_backfill_updates(cur, target, rec)
+    if not updates:
+        return False, []
+
+    if not dry_run:
+        set_sql = ', '.join(f'{col}=?' for col in updates)
+        params = list(updates.values()) + [target['id']]
+        cur.execute(f'UPDATE land_master SET {set_sql} WHERE id=?', params)
+        cur.execute(
+            "INSERT INTO transcript_import_log (filename,event_key,owner_name,land_key,reg_reason,status,error_msg) VALUES (?,?,?,?,?,?,?)",
+            (filename, rec.get('event_key'), rec['owner_name'], rec['land_match_key'], rec.get('reg_reason'), 'backfilled', ','.join(updates))
+        )
+    return True, sorted(updates)
 
 
 # ── Telegram 推播 ─────────────────────────────────────────────────────────────
@@ -665,493 +1012,45 @@ def build_tg_message(filename: str, records: list[dict],
 # 近半年買賣：登記原因='買賣' AND 登記日期距今 ≤ 180 天 AND 未售出
 #
 
-_SOLD_VALS  = {'已售', '是', 'y', '1', '已售出'}   # lower-case 比對
-
-from openpyxl.styles import Font, PatternFill, Color
-
-MASTER_FONT      = Font(name='微軟正黑體', size=10)
-SOLD_FONT_STYLE  = Font(name='微軟正黑體', size=10, color='999999')
-SOLD_FILL_STYLE  = PatternFill('solid', fgColor='EBEBEB')   # 淡灰
-RECENT_FILL_STYLE= PatternFill('solid', fgColor='FFFACD')   # 淡黃（lemon chiffon）
-MARK_SOLD_FILL   = PatternFill('solid', fgColor='FFD7D7')   # 淡紅（標記已售瞬間保留，下次 reformat 轉灰）
-NO_FILL          = PatternFill(fill_type=None)
-
-
-def _sold_flag(v) -> bool:
-    if v is None:
-        return False
-    return str(v).strip().lower() in _SOLD_VALS or v is True or v == 1
-
-
-def _roc_date_to_ad(s) -> 'datetime.date | None':
-    """將民國日期字串轉為西元 date，供半年比對用。"""
-    from datetime import date
-    import re
-    if not s:
-        return None
-    s = str(s).strip()
+def _batch_land_master_ids(db_path: str, batch_id: str) -> list[int]:
+    if not batch_id:
+        return []
+    conn = sqlite3.connect(db_path)
     try:
-        m = re.match(r'(\d+)年(\d+)月(\d+)日', s)
-        if m:
-            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            return date(y + 1911, mo, d)
-        m = re.match(r'(\d+)/(\d+)/(\d+)', s)
-        if m:
-            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            return date(y + 1911, mo, d)
-    except (ValueError, OverflowError):
-        pass
-    return None
-
-
-def _row_fill_and_font(sold_val, reg_reason, reg_date_str, cutoff):
-    """回傳 (fill, font) for a data row. cutoff = date 180 days ago."""
-    if _sold_flag(sold_val):
-        return SOLD_FILL_STYLE, SOLD_FONT_STYLE
-    if str(reg_reason or '').strip() == '買賣':
-        d = _roc_date_to_ad(reg_date_str)
-        if d and d >= cutoff:
-            return RECENT_FILL_STYLE, MASTER_FONT
-    return NO_FILL, MASTER_FONT
-
-
-def _apply_row_format(ws, row_num: int, fill, font, max_col: int):
-    """對單列套用格式（只改 fill + font color，不改 border/alignment）。"""
-    for c in range(1, max_col + 1):
-        cell = ws.cell(row_num, c)
-        cell.fill = fill
-        cell.font = font
-
-
-def reformat_and_sort_master(dry_run: bool = False) -> dict:
-    """
-    全表排序 + 重新套用格式。
-    排序規則：地段 → 地號 → 登記日期（民國升序）→ 登記次序
-    格式規則：已售出→灰；近半年買賣→淡黃；其他→正常
-    回傳 {'sorted': True, 'sold_grey': N, 'recent_yellow': N, 'elapsed': secs}
-    """
-    import time
-    from datetime import date, timedelta
-    import openpyxl
-
-    t0 = time.time()
-    cutoff = date.today() - timedelta(days=180)
-
-    EXCEL = str(EXCEL_MASTER)
-    SEC_COL    = _XC['地段']        # 0-based
-    NO_COL     = _XC['地號']
-    DATE_COL   = _XC['登記日期']
-    SEQ_COL    = _XC['次序']
-    SOLD_COL   = _XC['已售出']
-    REASON_COL = _XC['登記原因']
-
-    # ── Step 1: 讀取所有列值（read_only 快速）──
-    print('[reformat] Step 1/4: 讀取資料…')
-    wb_r = openpyxl.load_workbook(EXCEL, read_only=True, data_only=True)
-    ws_r = wb_r.active
-    header = [ws_r.cell(1, c+1).value for c in range(ws_r.max_column)]
-    all_rows = [list(row) for row in ws_r.iter_rows(min_row=2, values_only=True)]
-    max_col = ws_r.max_column
-    wb_r.close()
-    print(f'  {len(all_rows):,} 列，{max_col} 欄，耗時 {time.time()-t0:.1f}s')
-
-    # ── Step 2: 排序 ──
-    print('[reformat] Step 2/4: 排序…')
-
-    def sort_key(row):
-        sec  = normalize_section(str(row[SEC_COL] or ''))
-        no   = normalize_land_no(str(row[NO_COL] or ''))
-        dt   = _roc_date_to_ad(row[DATE_COL]) or date(1900, 1, 1)
-        try:
-            seq = int(str(row[SEQ_COL] or '0').strip().lstrip('0') or '0')
-        except ValueError:
-            seq = 0
-        return (sec, no, dt, seq)
-
-    all_rows.sort(key=sort_key)
-    print(f'  排序完成，耗時 {time.time()-t0:.1f}s')
-
-    if dry_run:
-        sold_c = sum(1 for r in all_rows if _sold_flag(r[SOLD_COL]))
-        recent_c = sum(1 for r in all_rows
-                       if not _sold_flag(r[SOLD_COL])
-                       and str(r[REASON_COL] or '') == '買賣'
-                       and _roc_date_to_ad(r[DATE_COL]) and _roc_date_to_ad(r[DATE_COL]) >= cutoff)
-        return {'sorted': True, 'sold_grey': sold_c, 'recent_yellow': recent_c,
-                'elapsed': time.time() - t0}
-
-    # ── Step 3: 寫回 + 套用格式 ──
-    print('[reformat] Step 3/4: 載入可寫 workbook…')
-    wb = openpyxl.load_workbook(EXCEL)
-    ws = wb.active
-    print(f'  載入完成，耗時 {time.time()-t0:.1f}s')
-
-    print('[reformat] Step 4/4: 寫入排序後資料 + 格式…')
-    sold_grey = 0
-    recent_yellow = 0
-
-    for i, row_data in enumerate(all_rows, start=2):
-        sold_val   = row_data[SOLD_COL]
-        reason_val = row_data[REASON_COL]
-        date_val   = row_data[DATE_COL]
-
-        fill, font = _row_fill_and_font(sold_val, reason_val, date_val, cutoff)
-        if fill is SOLD_FILL_STYLE:
-            sold_grey += 1
-        elif fill is RECENT_FILL_STYLE:
-            recent_yellow += 1
-
-        for c_idx, val in enumerate(row_data, start=1):
-            cell = ws.cell(i, c_idx)
-            cell.value = val
-            cell.fill  = fill
-            cell.font  = font
-
-        if i % 10000 == 0:
-            pct = (i - 1) / len(all_rows) * 100
-            print(f'  進度 {pct:.0f}%（{i-1:,}/{len(all_rows):,}）耗時 {time.time()-t0:.1f}s')
-
-    # 清除多餘列（排序後列數不變，但以防萬一）
-    if ws.max_row > len(all_rows) + 1:
-        ws.delete_rows(len(all_rows) + 2, ws.max_row - len(all_rows) - 1)
-
-    print(f'[reformat] 儲存中…')
-    wb.save(EXCEL)
-    wb.close()
-
-    elapsed = time.time() - t0
-    print(f'[reformat] 完成！已售灰={sold_grey} 近半年黃={recent_yellow} 耗時={elapsed:.1f}s')
-    return {'sorted': True, 'sold_grey': sold_grey,
-            'recent_yellow': recent_yellow, 'elapsed': elapsed}
-
-
-# ── 實價提醒報表：標記已處理 ────────────────────────────────────────────────
-#
-# 實價提醒報表的正確定位：
-#   = 買賣異動待調閱清單，來源為實價登錄比對結果
-#   只追蹤「買賣交易」訊號，不追蹤增貸、抵押、他項權利設定等異動
-#
-# 增貸/抵押/他項異動 → 應歸屬「他項權利情報」或「地主金融壓力」模組（未來建置）
-#
-REALPRICE_REPORT = EXCEL_DIR / '最新完成版' / '實價提醒報表_最新完成版.xlsx'
-_RP_COL_SECTION  = '地段'
-_RP_COL_LAND_NO  = '地號'
-_RP_COL_ACTION   = '建議動作'
-
-# 只有這些登記原因的電傳才代表「買賣已調閱」，可標記實價提醒已處理
-_RP_BUYSEL_REASONS = {'買賣'}
-
-
-def mark_realprice_processed(all_inserted: list[dict], dry_run: bool = False) -> int:
-    """
-    電傳解析成功入庫後，將實價提醒報表中對應地號的列直接移除。
-
-    ══ 正式規則（v5.3）══
-    實價提醒報表 = 尚未調閱的待辦清單。
-    已解析電傳（買賣事件）→ 直接刪除對應列，不留「已調閱」狀態。
-
-    觸發條件（三者同時成立）：
-      1. reg_reason == '買賣'（買賣事件，對應實價登錄追蹤目的）
-      2. 該地號成功寫入 SQLite land_master
-      3. 實價提醒報表有該地號的列（無論目前建議動作為何）
-
-    不觸發條件：
-      - 增貸、抵押權設定、他項設定、地目調整、繼承、分割等非買賣事件
-
-    回傳移除列數。
-    """
-    import openpyxl
-
-    # 只取買賣登記原因的地號
-    buysel_keys = {
-        (r['normalized_section'], r['normalized_land_no'])
-        for r in all_inserted
-        if (r.get('reg_reason') or '').strip() in _RP_BUYSEL_REASONS
-    }
-    if not REALPRICE_REPORT.exists() or not buysel_keys:
-        return 0
-
-    wb = openpyxl.load_workbook(str(REALPRICE_REPORT))
-    ws = wb.active
-
-    headers = [ws.cell(1, c).value for c in range(1, ws.max_column + 1)]
-    def col(name):
-        return headers.index(name) + 1 if name in headers else None
-
-    sec_col    = col(_RP_COL_SECTION)
-    no_col     = col(_RP_COL_LAND_NO)
-    if not (sec_col and no_col):
-        return 0
-
-    # 收集待刪列號（由大到小刪，避免位移）
-    rows_to_delete = []
-    for r in range(2, ws.max_row + 1):
-        sec = normalize_section(str(ws.cell(r, sec_col).value or ''))
-        no  = normalize_land_no(str(ws.cell(r, no_col).value or ''))
-        if (sec, no) in buysel_keys:
-            rows_to_delete.append(r)
-
-    if rows_to_delete and not dry_run:
-        for r in sorted(rows_to_delete, reverse=True):
-            ws.delete_rows(r)
-        wb.save(str(REALPRICE_REPORT))
-
-    wb.close()
-    return len(rows_to_delete)
-
-
-# ── Excel 主清冊同步 ─────────────────────────────────────────────────────────
-
-def sync_excel(all_inserted: list[dict], dry_run: bool) -> dict:
-    """
-    同步更新主清冊 Excel。正確邏輯：
-
-    新地主（買賣）：
-      1. 找同地段地號的所有舊地主列
-         → 已售出=1，備註追加「依新電傳確認移轉，已新增新地主列」，更新日期=今日
-      2. 在「最後一筆舊地主列正下方」插入新地主列（insert_rows）
-         → 已售出=0，更新日期=今日，填入電傳資料
-
-    非買賣 / 新地主本人已在清冊：
-      → 只更新次序/登記日期/登記原因/發生日期/更新日期，不新增列
-
-    覆寫同一個正式主清冊檔案。
-    回傳 {sold_rows, inserted_rows, updated_rows, preview, excel_path}
-    """
-    import openpyxl
-    from openpyxl.styles import Font, PatternFill
-
-    if not all_inserted:
-        return {'sold_rows': 0, 'inserted_rows': 0, 'updated_rows': 0,
-                'preview': [], 'excel_path': str(EXCEL_MASTER)}
-
-    today = datetime.now().strftime('%Y/%m/%d')
-
-    print(f'\n[Excel 同步] 讀取主清冊...')
-    wb = openpyxl.load_workbook(str(EXCEL_MASTER), data_only=True)
-    ws = wb.active
-
-    # 建立 (norm_sec, norm_no) → [row_1based, ...] 排序後的列表
-    # 以及 (norm_sec, norm_no, owner_name) → row_1based
-    land_rows:  dict[tuple, list[int]] = {}
-    owner_rows: dict[tuple, int]       = {}
-
-    total_data_rows = ws.max_row - 1
-    print(f'  {total_data_rows:,} 資料列，建立索引中...')
-
-    for r in range(2, ws.max_row + 1):
-        sec_v = ws.cell(r, _XC['地段'] + 1).value
-        no_v  = ws.cell(r, _XC['地號'] + 1).value
-        name  = str(ws.cell(r, _XC['所有權人'] + 1).value or '').strip()
-        n_sec = normalize_section(str(sec_v or ''))
-        n_no  = normalize_land_no(str(no_v or ''))
-        lk = (n_sec, n_no)
-        land_rows.setdefault(lk, []).append(r)
-        if name:
-            owner_rows[(n_sec, n_no, name)] = r
-
-    DATA_FONT = Font(name='微軟正黑體', size=10)
-    NEW_FILL  = PatternFill('solid', fgColor='E2EFDA')   # 淡綠：新增列（臨時，reformat 後依規則覆蓋）
-
-    sold_rows     = 0
-    inserted_rows = 0
-    updated_rows  = 0
-    share_chg_rows= 0
-    preview       = []
-
-    # 建立 land_match_key → perm info 的 lookup（供略過 Excel 時顯示原因）
-    perm_info: dict[str, dict] = {}
-    for rec in all_inserted:
-        lmk = rec['land_match_key']
-        if lmk not in perm_info:
-            perm_info[lmk] = {
-                'allow_sold_mark': rec.get('allow_sold_mark') is True,
-                'reason': '',
-            }
-
-    # ── 按地號分組，收集同地號所有新地主，統一做 diff ──
-    # all_inserted 可能含同一地號的多筆新地主（一份電傳可有多共有人）
-    from collections import defaultdict
-    by_land: dict[tuple, list[dict]] = defaultdict(list)
-    for rec in all_inserted:
-        lk = (rec['normalized_section'], rec['normalized_land_no'])
-        by_land[lk].append(rec)
-
-    # ops: list of (action, target_row_or_None, list[old_rows], rec)
-    ops = []
-
-    for lk, new_recs in by_land.items():
-        n_sec, n_no = lk
-        all_land_rows = land_rows.get(lk, [])
-        land_label    = f'{new_recs[0]["section_raw"]} {new_recs[0]["land_no_raw"]}'
-
-        # 同地號可能混有舊電傳(False)和新電傳(True)
-        # 策略：
-        #   舊電傳補歷史（sys_status='舊電傳補歷史'）→ 完全跳過 Excel（保護正式資料不被舊資料覆蓋）
-        #   同日事件（sys_status='待人工確認'）       → 做 diff、可插入新地主，但不標已售
-        #   新電傳（allow_sold_mark=True）            → 完整 diff + 標已售
-        all_stale = [r for r in new_recs if r.get('sys_status') == '舊電傳補歷史']
-        if all_stale and len(all_stale) == len(new_recs):
-            # 全部都是舊電傳，完全跳過 Excel
-            preview.append(f'  ⚠️  略過Excel更新  {land_label}  （全為舊電傳補歷史）')
-            continue
-
-        active_recs = [r for r in new_recs if r.get('allow_sold_mark') is True]
-        # 同日事件：allow_sold_mark=False 但仍可插入 Excel（不標已售）
-        same_day_recs = [r for r in new_recs if r.get('sys_status') == '待人工確認']
-        # diff 優先用 active_recs（新電傳）；若只有同日事件，用 same_day_recs 做 diff（只插入不標售）
-        diff_recs = active_recs if active_recs else same_day_recs
-        mark_sold_allowed = bool(active_recs)   # 只有新電傳才允許標已售
-        if not diff_recs:
-            preview.append(f'  ⚠️  略過Excel更新  {land_label}  （無可用記錄）')
-            continue
-        new_recs = diff_recs
-
-        # 把 Excel 舊地主整理成 dict 格式供 diff 使用
-        old_recs_excel = []
-        for r in all_land_rows:
-            old_recs_excel.append({
-                '_row':          r,
-                'owner_name':    str(ws.cell(r, _XC['所有權人']       + 1).value or '').strip(),
-                'owner_id_full': str(ws.cell(r, _XC['統一編號（完整）'] + 1).value or '').strip(),
-                'owner_id_masked': str(ws.cell(r, _XC['統一編號（遮罩）'] + 1).value or '').strip(),
-                'share_numer':   str(ws.cell(r, _XC['分子']           + 1).value or '').strip(),
-                'share_denom':   str(ws.cell(r, _XC['分母']           + 1).value or '').strip(),
-            })
-
-        result = diff_owners(new_recs, old_recs_excel)
-
-        # 判定插入位置：同地號 Excel 列中最大 row
-        insert_after = max(all_land_rows) if all_land_rows else None
-
-        # A. 消失的地主 → 標已售出（只有 allow_sold_mark=True 的電傳才執行）
-        for old_r in result['disappeared']:
-            row = old_r['_row']
-            if mark_sold_allowed:
-                ops.append(('mark_sold', row, old_r, None))
-                sold_rows += 1
-                preview.append(f'  ❌ 標已售出  {land_label}  row={row}  {old_r["owner_name"]}'
-                               f'  （{_owner_id(old_r)}）')
-            else:
-                preview.append(f'  ⚠️  待人工確認  {land_label}  row={row}  {old_r["owner_name"]}'
-                               f'  （同日事件，不標已售，待人工確認）')
-
-        # B. 持分改變
-        for old_r, new_r in result['share_changed']:
-            row = old_r['_row']
-            ops.append(('mark_share_changed', row, old_r, new_r))
-            share_chg_rows += 1
-            preview.append(f'  ⚠️  持分異動  {land_label}  row={row}  {old_r["owner_name"]}'
-                           f'  {_share_str(old_r)} → {_share_str(new_r)}  備註待確認')
-
-        # C. 未變動地主
-        for old_r, new_r in result['unchanged']:
-            preview.append(f'  ✅ 保持持有  {land_label}  row={old_r["_row"]}  {old_r["owner_name"]}'
-                           f'  持分={_share_str(old_r)}')
-
-        # D. 新增地主 → 插入在最後一筆下方
-        for new_r in result['added']:
-            ops.append(('insert_new', insert_after, None, new_r))
-            inserted_rows += 1
-            insert_pos = (insert_after + 1) if insert_after else '末尾'
-            preview.append(f'  ➕ 新增地主  {land_label}  插入 row={insert_pos}  '
-                           f'{new_r["owner_name"]}  持分={_share_str(new_r)}  '
-                           f'event_key={new_r.get("event_key","")[:12]}...')
-            # 確認下一個新增地主插入位置遞增
-            if insert_after is not None:
-                insert_after += 1
-
-    # ── dry-run：只印不執行 ──
-    if dry_run:
-        print(f'\n  [dry-run] 共有人 diff 結果：')
-        for line in preview:
-            print(f'  {line}')
-        print(f'\n  [dry-run] 摘要：標記已售出={sold_rows}  持分異動={share_chg_rows}'
-              f'  插入新地主={inserted_rows}（未寫入）')
-        wb.close()
-        return {'sold_rows': sold_rows, 'inserted_rows': inserted_rows,
-                'updated_rows': updated_rows, 'share_chg_rows': share_chg_rows,
-                'preview': preview, 'excel_path': str(EXCEL_MASTER)}
-
-    # ── 正式執行：先倒序 insert，再 mark_sold，最後 mark_share_changed ──
-    def _build_new_row_data(rec: dict) -> dict:
-        data = {
-            _XC['更新日期']:          today,
-            _XC['縣市']:              rec.get('city'),
-            _XC['地區']:              rec.get('district'),
-            _XC['地段']:              rec.get('section_raw'),
-            _XC['小段']:              rec.get('sub_section') or '',
-            _XC['地號']:              normalize_land_no(rec.get('land_no_raw') or ''),
-            _XC['公告現值']:          rec.get('announced_value'),
-            _XC['次序']:              rec.get('reg_seq'),
-            _XC['登記日期']:          rec.get('reg_date'),
-            _XC['登記原因']:          rec.get('reg_reason'),
-            _XC['發生日期']:          rec.get('cause_date'),
-            _XC['所有權人']:          rec.get('owner_name'),
-            _XC['統一編號（遮罩）']:  rec.get('owner_id_masked'),
-            _XC['統一編號（完整）']:  rec.get('owner_id_full'),
-            _XC['郵遞區號']:          rec.get('postal_code'),
-            _XC['住址']:              rec.get('address'),
-            _XC['已售出']:            0,
-            _XC['分母']:              rec.get('share_denom'),
-            _XC['分子']:              rec.get('share_numer'),
-            _XC['土地總坪數']:        rec.get('total_area_ping'),
-            _XC['電話']:              rec.get('phone'),
-            _XC['備註']:              rec.get('note'),
-        }
-        if EXCEL_HAS_SYS_COLS:
-            data.update({
-                _XC['系統處理狀態']: rec.get('sys_status') or '正常',
-                _XC['系統處理備註']: rec.get('sys_note') or '',
-                _XC['系統來源']:     rec.get('sys_source') or '電傳',
-                _XC['系統更新時間']: rec.get('sys_updated_at') or today,
-                _XC['系統批次ID']:   rec.get('sys_batch_id') or '',
-            })
-        return data
-
-    # insert_new：倒序（避免行號偏移）
-    insert_ops = [(op, tgt, old, rec) for op, tgt, old, rec in ops if op == 'insert_new']
-    for op, insert_after, _, rec in sorted(insert_ops, key=lambda x: -(x[1] or 0)):
-        nr = (insert_after + 1) if insert_after is not None else ws.max_row + 1
-        if insert_after is not None:
-            ws.insert_rows(nr)
-        data = _build_new_row_data(rec)
-        for ci, val in data.items():
-            cell = ws.cell(nr, ci + 1)
-            cell.value = val
-            cell.font  = DATA_FONT
-            cell.fill  = NEW_FILL
-        for col_name in ('地號', '統一編號（遮罩）', '統一編號（完整）', '郵遞區號', '電話'):
-            ws.cell(nr, _XC[col_name] + 1).number_format = '@'
-
-    # mark_sold → 整列反灰
-    for op, tgt, old_r, _ in ops:
-        if op == 'mark_sold':
-            old_note = str(ws.cell(tgt, _XC['備註'] + 1).value or '').strip()
-            new_note = f'{old_note}｜依電傳確認移轉({today})已新增新地主'.lstrip('｜')
-            ws.cell(tgt, _XC['已售出']   + 1).value = 1
-            ws.cell(tgt, _XC['備註']     + 1).value = new_note
-            ws.cell(tgt, _XC['更新日期'] + 1).value = today
-            _apply_row_format(ws, tgt, SOLD_FILL_STYLE, SOLD_FONT_STYLE, ws.max_column)
-
-    # mark_share_changed
-    SHARE_CHG_FILL = PatternFill('solid', fgColor='FFF2CC')
-    for op, tgt, old_r, new_r in ops:
-        if op == 'mark_share_changed':
-            old_note = str(ws.cell(tgt, _XC['備註'] + 1).value or '').strip()
-            note_add = f'持分異動待確認({today})：{_share_str(old_r)}→{_share_str(new_r)}'
-            ws.cell(tgt, _XC['備註']     + 1).value = f'{old_note}｜{note_add}'.lstrip('｜')
-            ws.cell(tgt, _XC['更新日期'] + 1).value = today
-            ws.cell(tgt, _XC['備註']     + 1).fill  = SHARE_CHG_FILL
-
-    print(f'  儲存中...')
-    wb.save(str(EXCEL_MASTER))
-    wb.close()
-    print(f'  已儲存：{EXCEL_MASTER}')
-
-    return {'sold_rows': sold_rows, 'inserted_rows': inserted_rows,
-            'updated_rows': updated_rows, 'share_chg_rows': share_chg_rows,
-            'preview': preview, 'excel_path': str(EXCEL_MASTER)}
+        rows = conn.execute(
+            """
+            SELECT id
+            FROM land_master
+            WHERE sys_batch_id = ?
+              AND is_sold = 0
+            ORDER BY id
+            """,
+            (batch_id,),
+        ).fetchall()
+        return [int(row[0]) for row in rows]
+    finally:
+        conn.close()
+
+
+def run_strict_identity_for_batch(db_path: str, batch_id: str, apply: bool) -> tuple[int, str]:
+    ids = _batch_land_master_ids(db_path, batch_id)
+    if not ids:
+        return 0, '本批次沒有可回查的 active 主清冊列'
+    script = PROJECT_ROOT / 'scripts' / 'strict_master_housepro_identity_match.py'
+    cmd = [
+        sys.executable,
+        str(script),
+        '--ids',
+        ','.join(str(i) for i in ids),
+        '--report-only',
+    ]
+    if apply:
+        cmd.append('--apply')
+    proc = subprocess.run(cmd, cwd=str(PROJECT_ROOT), text=True, capture_output=True)
+    output = (proc.stdout or '') + (proc.stderr or '')
+    if proc.returncode != 0:
+        raise RuntimeError(f'嚴格SQL身份命中流程失敗：{output}')
+    return len(ids), output.strip()
 
 
 # ── 主流程 ──────────────────────────────────────────────────────────────────
@@ -1167,7 +1066,7 @@ def process_file(path: Path, con: sqlite3.Connection,
     force=True 時略過舊電傳保護，強制處理。
     """
     result = {'status': 'ok', 'records': [], 'inserted': [],
-              'sold_marked': 0, 'stale_lands': [], 'error': ''}
+              'backfilled': [], 'sold_marked': 0, 'stale_lands': [], 'error': ''}
 
     try:
         records = parse_transcript(path)
@@ -1177,6 +1076,8 @@ def process_file(path: Path, con: sqlite3.Connection,
         return result
 
     result['records'] = records
+    for rec in records:
+        rec['source_file'] = path.name
     cur = con.cursor()
 
     # ── 舊電傳防覆蓋：計算每個地號的 allow_sold_mark ──
@@ -1204,6 +1105,13 @@ def process_file(path: Path, con: sqlite3.Connection,
         ek = rec['event_key']
         if not ek:
             result['error'] += f'owner={rec["owner_name"]} event_key 為空（跳過）; '
+            continue
+
+        # 先補齊既有 active 列缺漏欄位；同地號同登記次序/身分線索時，不另造重複地主列。
+        did_backfill, backfill_cols = backfill_existing_row(cur, rec, dry_run, path.name)
+        if did_backfill:
+            rec['_backfilled_columns'] = backfill_cols
+            result['backfilled'].append(rec)
             continue
 
         # 是否已存在
@@ -1254,10 +1162,14 @@ def process_file(path: Path, con: sqlite3.Connection,
             # 消失的地主 → is_sold=1
             for old_r in diff['disappeared']:
                 now_str = result['inserted'][0]['updated_at']
+                sold_note = '依電傳確認移轉，系統標記為歷史地主'
                 updated = cur.execute(
-                    """UPDATE land_master SET is_sold=1, updated_at=?
+                    """UPDATE land_master
+                       SET is_sold=1,
+                           updated_at=?,
+                           sys_note = COALESCE(NULLIF(sys_note, '') || ' | ', '') || ?
                        WHERE land_match_key=? AND owner_key=? AND is_sold=0""",
-                    (now_str, lmk, old_r['owner_key'])
+                    (now_str, sold_note, lmk, old_r['owner_key'])
                 ).rowcount
                 result['sold_marked'] += updated
                 if updated:
@@ -1277,6 +1189,9 @@ def main():
     ap = argparse.ArgumentParser(description='電傳 YAML → SQLite')
     ap.add_argument('--dry-run', action='store_true', help='只解析，不寫入，不移動檔案')
     ap.add_argument('--force',   action='store_true', help='略過舊電傳保護，強制處理（危險）')
+    ap.add_argument('--telegram', action='store_true', help='正式執行後推播 Telegram 摘要（預設不推播）')
+    ap.add_argument('--strict-identity', action='store_true', help='解析後對本批次列產生嚴格SQL身份命中報告（不寫 raw land_master）')
+    ap.add_argument('--apply-strict-identity', action='store_true', help='解析後以嚴格SQL身份命中寫入 land_master_enrichment；不覆蓋原始主清冊')
     ap.add_argument('--db', default=str(DB_PATH))
     args = ap.parse_args()
 
@@ -1292,6 +1207,12 @@ def main():
     # 建立 log 表
     con = sqlite3.connect(args.db)
     con.execute(DDL_LOG)
+    if not dry_run:
+        DONE_DIR.mkdir(parents=True, exist_ok=True)
+        ERROR_DIR.mkdir(parents=True, exist_ok=True)
+        added_cols = ensure_transcript_columns(con)
+        if added_cols:
+            print(f'已補齊電傳欄位：{", ".join(added_cols)}')
     con.commit()
 
     # 掃描待解析資料夾
@@ -1310,13 +1231,14 @@ def main():
     batch_id    = f'TXN_{ts[:10].replace("-","")}_{ts[11:16].replace(":",""):s}_{batch_seq:03d}'
 
     total_inserted   = 0
+    total_backfilled = 0
     total_sold       = 0
     total_skipped    = 0
     total_error      = 0
     total_stale      = 0
     all_stale_info   = []
     dry_run_samples  = []
-    all_inserted_recs = []   # 收集所有成功插入的 rec，供 Excel 同步用
+    all_inserted_recs = []   # 收集所有成功插入的 rec，供批次後續統計 / 嚴格身份回查
 
     for f in files:
         print(f'\n── {f.name} ──')
@@ -1324,9 +1246,10 @@ def main():
 
         n_rec     = len(result['records'])
         n_insert  = len(result['inserted'])
+        n_backfill = len(result.get('backfilled', []))
         n_sold    = result['sold_marked']
         # 跳過 = 解析成功但 event_key 已存在
-        n_skipped = n_rec - n_insert if result['status'] == 'ok' else 0
+        n_skipped = n_rec - n_insert - n_backfill if result['status'] == 'ok' else 0
 
         if result['status'] == 'error':
             total_error += 1
@@ -1351,6 +1274,7 @@ def main():
                 print(f'  → 移至 電傳錯誤/  （原始檔保留，錯誤說明寫入 {f.name}.error.log）')
         else:
             total_inserted += n_insert
+            total_backfilled += n_backfill
             total_sold     += n_sold
             total_skipped  += n_skipped
             stale_lands = result.get('stale_lands', [])
@@ -1358,8 +1282,8 @@ def main():
             total_stale    += n_stale
             if not force:
                 all_stale_info.extend(stale_lands)
-            print(f'  解析筆數：{n_rec}　新增：{n_insert}　SKIP：{n_skipped}　標記已售出：{n_sold}'
-                  + (f'　⚠️ SQLite補歷史（不更新Excel）：{n_stale}地號' if n_stale and not force else '')
+            print(f'  解析筆數：{n_rec}　新增：{n_insert}　補缺：{n_backfill}　SKIP：{n_skipped}　標記已售出：{n_sold}'
+                  + (f'　⚠️ 保守處理：{n_stale}地號' if n_stale and not force else '')
                   + (f'　[--force略過警告]' if n_stale and force else ''))
             if not force:
                 for info in stale_lands:
@@ -1369,6 +1293,10 @@ def main():
                 participated = '（已售判定）' if rec.get('allow_sold_mark') is True else '（補歷史/不標已售）'
                 print(f'    ✅ [{rec["reg_reason"] or "—"}] {rec["section_raw"]} {rec["land_no_raw"]} → {rec["owner_name"]}'
                       f'  {participated}  [{rec.get("sys_status","—")}]')
+            for rec in result.get('backfilled', [])[:3]:
+                cols = ','.join(rec.get('_backfilled_columns') or [])
+                print(f'    🧩 補缺 {rec["section_raw"]} {rec["land_no_raw"]} → {rec["owner_name"]}'
+                      f'  欄位：{cols}')
 
             if dry_run:
                 dry_run_samples.extend(result['records'][:5])
@@ -1381,8 +1309,8 @@ def main():
                 shutil.move(str(f), str(dest))
                 print(f'  → 移至 電傳已完成/')
 
-                # Telegram
-                if result['inserted']:
+                # Telegram: 預設不推播，避免批次入庫時洗版；需要時明確加 --telegram。
+                if args.telegram and result['inserted']:
                     msg = build_tg_message(f.name, result['records'],
                                            result['inserted'], n_sold)
                     _send_telegram(msg)
@@ -1390,43 +1318,32 @@ def main():
 
     con.close()
 
-    # ── Excel 同步（所有檔案處理完後一次執行）──
-    excel_result = {'sold_rows': 0, 'updated_rows': 0, 'inserted_rows': 0,
-                    'share_chg_rows': 0, 'excel_path': str(EXCEL_MASTER)}
-    if all_inserted_recs or dry_run:
-        recs_for_sync = all_inserted_recs if not dry_run else (dry_run_samples or [])
-        if recs_for_sync or all_inserted_recs:
-            excel_result = sync_excel(
-                all_inserted_recs if not dry_run else dry_run_samples,
-                dry_run=dry_run
+    strict_identity_summary = ''
+    strict_identity_ids = 0
+    if args.strict_identity or args.apply_strict_identity:
+        if dry_run:
+            strict_identity_summary = 'dry-run 未寫入本批次列；正式解析後才會以本批次 SQL row 回查嚴格身份命中。'
+        else:
+            print('\n[嚴格SQL身份命中] 本批次主清冊列回查中...')
+            strict_identity_ids, strict_identity_summary = run_strict_identity_for_batch(
+                args.db,
+                batch_id,
+                apply=args.apply_strict_identity,
             )
-
-    # ── 全表排序 + 格式化 ──
-    fmt_result = {'sorted': False, 'sold_grey': 0, 'recent_yellow': 0}
-    if all_inserted_recs and not dry_run:
-        print('\n[reformat] 重新套用格式與排序…')
-        fmt_result = reformat_and_sort_master(dry_run=False)
-
-    # ── 實價提醒報表：移除已處理地號（只處理買賣事件）──
-    rp_marked = 0
-    if all_inserted_recs and not dry_run:
-        rp_marked = mark_realprice_processed(all_inserted_recs, dry_run=False)
-        if rp_marked:
-            print(f'\n[實價報表] 已從待調閱清單移除 {rp_marked} 列：{REALPRICE_REPORT.name}')
+            print(strict_identity_summary)
 
     print(f'\n{"─"*50}')
     if dry_run:
         print(f'{mode_label} 摘要')
         print(f'  可解析檔數          ：{len(files) - total_error}')
         print(f'  可新增 SQLite 事件  ：{total_inserted}')
+        print(f'  可補齊既有主清冊列  ：{total_backfilled}')
         print(f'  SKIP（已存在）      ：{total_skipped}')
         print(f'  會標記已售出（SQLite）：（dry-run 不執行比對）')
         print(f'  解析失敗            ：{total_error}')
-        print(f'\nExcel 同步預覽（dry-run）：')
-        print(f'  消失地主→標已售出  ：{excel_result["sold_rows"]}')
-        print(f'  插入新地主列        ：{excel_result["inserted_rows"]}')
-        print(f'  持分異動→備註       ：{excel_result.get("share_chg_rows",0)}')
-        print(f'  現有列保持不變      ：（見上方 diff 明細）')
+        print(f'\n主清冊 Excel：不使用內容列；需要檢視時另由 SQL 匯出')
+        if args.strict_identity or args.apply_strict_identity:
+            print(f'\n嚴格SQL身份命中：{strict_identity_summary}')
         print(f'\n檔案移動規則（dry-run 不執行）：')
         print(f'  成功 → {DONE_DIR}')
         print(f'  失敗 → {ERROR_DIR}  + .error 說明檔')
@@ -1446,23 +1363,19 @@ def main():
             print()
         print(f'SQLite：')
         print(f'  實際新增事件        ：{total_inserted}')
+        print(f'  補齊既有列          ：{total_backfilled}')
         print(f'  SKIP（已存在）      ：{total_skipped}')
         print(f'  標記已售出          ：{total_sold}')
         print(f'  舊電傳跳過地號      ：{total_stale}')
         print(f'  解析失敗            ：{total_error}')
-        print(f'Excel 主清冊同步：')
-        print(f'  消失地主→標已售出  ：{excel_result["sold_rows"]}')
-        print(f'  插入新地主列        ：{excel_result["inserted_rows"]}')
-        print(f'  持分異動→備註       ：{excel_result.get("share_chg_rows",0)}')
-        print(f'  主清冊路徑          ：{excel_result["excel_path"]}')
-        print(f'格式化：')
-        print(f'  已售出反灰列數      ：{fmt_result["sold_grey"]}')
-        print(f'  近半年買賣反黃列數  ：{fmt_result["recent_yellow"]}')
-        print(f'  全表排序            ：{"✅" if fmt_result["sorted"] else "跳過"}')
-        print(f'實價提醒報表：')
-        print(f'  從待調閱清單移除    ：{rp_marked} 列')
+        print(f'主清冊 Excel：')
+        print(f'  內容列              ：不使用；需要檢視時另由 SQL 匯出')
         print(f'系統：')
         print(f'  批次ID              ：{batch_id}')
+        if args.strict_identity or args.apply_strict_identity:
+            print(f'嚴格SQL身份命中：')
+            print(f'  回查本批次列        ：{strict_identity_ids}')
+            print(f'  模式                ：{"寫入分析補強層" if args.apply_strict_identity else "只產生報告"}')
 
 
 if __name__ == '__main__':

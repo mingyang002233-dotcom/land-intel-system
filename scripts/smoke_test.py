@@ -27,6 +27,7 @@ class Check:
     must_contain: list[str] | None = None
     must_contain_any: list[str] | None = None
     requires_land_intel_db: bool = False
+    requires_path: str | None = None
 
 
 def existing_python_files() -> list[str]:
@@ -49,6 +50,10 @@ def run_check(check: Check) -> bool:
     if check.requires_land_intel_db and not LAND_INTEL_DB.exists():
         print(f"[SKIP] {check.name}")
         print(f"  private local DB not found: {LAND_INTEL_DB}")
+        return True
+    if check.requires_path and not (PROJECT_ROOT / check.requires_path).exists():
+        print(f"[SKIP] {check.name}")
+        print(f"  private/local path not found: {PROJECT_ROOT / check.requires_path}")
         return True
 
     missing_scripts = [
@@ -113,6 +118,7 @@ def main() -> int:
             [py, "scripts/query_housepro_active_v2.py", "F129477081", "--limit", "1", "--contact-limit", "2"],
             {0},
             ["HousePro Active v2 CLI"],
+            requires_path="database/housepro_active_v2.db",
         ),
         Check(
             "HousePro USB-derived read-only ID lookup or disconnected cold store",
