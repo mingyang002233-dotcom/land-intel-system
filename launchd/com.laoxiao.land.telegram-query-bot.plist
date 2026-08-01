@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.laoxiao.land.telegram-query-bot</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Library/Frameworks/Python.framework/Versions/3.14/bin/python3</string>
+    <string>-u</string>
+    <string>/Users/xiaomingyang/projects/land-intel-system/scripts/telegram_query_bot.py</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/xiaomingyang/projects/land-intel-system</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/xiaomingyang</string>
+    <key>PATH</key>
+    <string>/Library/Frameworks/Python.framework/Versions/3.14/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+
+  <!-- 常駐：crash 或結束後 5 秒自動重啟 -->
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+
+  <!-- 登入時自動啟動 -->
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/xiaomingyang/projects/land-intel-system/logs/telegram-query-bot.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/xiaomingyang/projects/land-intel-system/logs/telegram-query-bot.err</string>
+</dict>
+</plist>
