@@ -136,23 +136,26 @@ def parse_date(value):
     if not text:
         return None
 
+    def _roc_date(roc_year: int, month: int, day: int) -> str | None:
+        try:
+            return datetime(roc_year + 1911, month, day).date().isoformat()
+        except ValueError:
+            return None
+
     # ROC year: 1150409 = 民國 115 年 4 月 9 日 = 2026-04-09
     if len(text) == 7 and text.isdigit():
-        try:
-            roc_year = int(text[:3])
-            month = int(text[3:5])
-            day = int(text[5:7])
-            return f"{roc_year + 1911:04d}-{month:02d}-{day:02d}"
-        except ValueError:
-            pass
+        parsed = _roc_date(int(text[:3]), int(text[3:5]), int(text[5:7]))
+        if parsed:
+            return parsed
     if len(text) == 6 and text.isdigit():
-        # 民國 YYY MM（月份）
-        try:
-            roc_year = int(text[:3])
-            month = int(text[3:5])
-            return f"{roc_year + 1911:04d}-{month:02d}-01"
-        except ValueError:
-            pass
+        # Older ROC years may be exported as YYMMDD, e.g. 941202 = 2005-12-02.
+        parsed = _roc_date(int(text[:2]), int(text[2:4]), int(text[4:6]))
+        if parsed:
+            return parsed
+        # Some rows omit the leading zero for month: 115409 = 2026-04-09.
+        parsed = _roc_date(int(text[:3]), int(text[3:4]), int(text[4:6]))
+        if parsed:
+            return parsed
 
     for fmt in ('%Y/%m/%d', '%Y-%m-%d', '%Y/%m', '%Y-%m'):
         try:
@@ -298,6 +301,13 @@ def build_sub_unique_key(prefix, rec, fname):
         rec.get('location_raw') or '',
         str(rec.get('area_sqm') or rec.get('park_area_sqm') or rec.get('building_area_sqm') or ''),
     ])
+
+
+def relative_source_path(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(PROJECT_ROOT.resolve()))
+    except Exception:
+        return str(path)
 
 
 # =========================================================
@@ -525,6 +535,7 @@ def parse_csv_file(path, file_info, cfg):
     with open(path, newline='', encoding='utf-8-sig') as f:
         reader = csv.DictReader(f)
         fieldnames = reader.fieldnames or []
+        source_path = relative_source_path(path)
         for raw_row in reader:
             stats['total'] += 1
 
@@ -540,7 +551,7 @@ def parse_csv_file(path, file_info, cfg):
                 rec = parse_main_row(raw_row, file_info, cfg)
                 if rec is None:
                     continue
-                rec['source_file'] = path.name
+                rec['source_file'] = source_path
                 rec['original_csv_row'] = original_csv_row
                 rec['unique_key'] = build_main_unique_key(rec)
                 if rec.get('parse_status') == 'partial':
@@ -555,7 +566,7 @@ def parse_csv_file(path, file_info, cfg):
                 rec['city'] = file_info.get('city')
                 rec['raw_json'] = json.dumps(raw_row, ensure_ascii=False)
                 rec['original_csv_row'] = original_csv_row
-                rec['source_file'] = path.name
+                rec['source_file'] = source_path
                 rec['unique_key'] = build_sub_unique_key('LD', rec, path.name)
                 out.append(('land_details', LAND_COLUMNS, rec))
 
@@ -564,7 +575,7 @@ def parse_csv_file(path, file_info, cfg):
                 rec['source_kind'] = sk
                 rec['raw_json'] = json.dumps(raw_row, ensure_ascii=False)
                 rec['original_csv_row'] = original_csv_row
-                rec['source_file'] = path.name
+                rec['source_file'] = source_path
                 rec['unique_key'] = build_sub_unique_key('BD', rec, path.name)
                 out.append(('build_details', BUILD_COLUMNS, rec))
 
@@ -573,7 +584,7 @@ def parse_csv_file(path, file_info, cfg):
                 rec['source_kind'] = sk
                 rec['raw_json'] = json.dumps(raw_row, ensure_ascii=False)
                 rec['original_csv_row'] = original_csv_row
-                rec['source_file'] = path.name
+                rec['source_file'] = source_path
                 rec['unique_key'] = build_sub_unique_key('PD', rec, path.name)
                 out.append(('park_details', PARK_COLUMNS, rec))
 
@@ -631,7 +642,7 @@ def import_csv_files(db_path=None, csv_dir=None, verbose=True):
                     records_added, records_skipped,
                     parse_partial, parse_failed, status, message)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (path.name, file_info['source_kind'], stats['total'],
+                (relative_source_path(path), file_info['source_kind'], stats['total'],
                  inserted, stats['total'] - inserted,
                  stats['parse_partial'], stats['parse_failed'],
                  'success',

@@ -22,10 +22,50 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from zipfile import ZipFile
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = Path(__file__).resolve().parent
 DB_PATH = PROJECT_ROOT / 'db' / 'land_intel.db'
+
+
+def extract_zip_if_needed(zip_path: Path, out_dir: Path) -> bool:
+    if out_dir.exists() and any(out_dir.glob('*.csv')):
+        return False
+    if not zip_path.exists():
+        return False
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with ZipFile(zip_path) as zf:
+        zf.extractall(out_dir)
+    return True
+
+
+def ensure_extracted_archives() -> list[Path]:
+    extracted: list[Path] = []
+
+    history_root = PROJECT_ROOT / 'csv' / 'history'
+    if history_root.exists():
+        for year_dir in sorted(history_root.iterdir()):
+            if not year_dir.is_dir():
+                continue
+            for zip_path in sorted(year_dir.glob('*_all.zip')):
+                season = zip_path.stem.removesuffix('_all')
+                out_dir = year_dir / season
+                if extract_zip_if_needed(zip_path, out_dir):
+                    extracted.append(out_dir)
+
+    monthly_root = PROJECT_ROOT / 'csv' / 'monthly'
+    if monthly_root.exists():
+        for year_dir in sorted(monthly_root.iterdir()):
+            if not year_dir.is_dir():
+                continue
+            for zip_path in sorted(year_dir.glob('*_all.zip')):
+                period = zip_path.stem.removesuffix('_all')
+                out_dir = year_dir / period
+                if extract_zip_if_needed(zip_path, out_dir):
+                    extracted.append(out_dir)
+
+    return extracted
 
 
 def get_row_count() -> int:
@@ -124,6 +164,12 @@ def main():
 
     before = get_row_count()
     print(f'匯入前 DB 總筆數: {before:,}')
+
+    extracted_dirs = ensure_extracted_archives()
+    if extracted_dirs:
+        print(f'自動解壓 ZIP {len(extracted_dirs)} 個：')
+        for d in extracted_dirs:
+            print(f'  {d.relative_to(PROJECT_ROOT)}')
 
     # ── Step 1：Parse 所有 CSV 目錄 ──────────────────────
     csv_dirs = collect_csv_dirs(extra)

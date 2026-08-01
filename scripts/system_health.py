@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 
@@ -19,6 +20,8 @@ DB_PATH = PROJECT_ROOT / "db" / "land_intel.db"
 WATCHLIST_PATH = PROJECT_ROOT / "config" / "watchlist.yaml"
 LOG_DIR = PROJECT_ROOT / "logs"
 ENV_PATHS = [PROJECT_ROOT / ".env", PROJECT_ROOT.parent / ".env"]
+SUCCESS_PREFIX = "monthly_update_success:"
+EXECUTION_TIME = time(8, 30)
 
 REQUIRED_TABLES = [
     "land_transactions",
@@ -101,6 +104,48 @@ def latest_monthly_log(log_dir: Path) -> Path | None:
     return logs[0] if logs else None
 
 
+def latest_due_window(ref: datetime) -> date:
+    """Latest LAND 實價登錄旬更 execution window: 2/12/22 08:30."""
+    today = ref.date()
+    for day in (22, 12, 2):
+        candidate = date(today.year, today.month, day)
+        if today > candidate or (today == candidate and ref.time() >= EXECUTION_TIME):
+            return candidate
+    previous_month = today.replace(day=1) - timedelta(days=1)
+    return date(previous_month.year, previous_month.month, 22)
+
+
+def latest_success_marker(conn: sqlite3.Connection) -> tuple[str, str, str] | None:
+    if not table_exists(conn, "update_history"):
+        return None
+    row = conn.execute(
+        """
+        SELECT checked_at, coverage_end, action_required
+        FROM update_history
+        WHERE action_required LIKE ?
+        ORDER BY checked_at DESC, id DESC
+        LIMIT 1
+        """,
+        (f"{SUCCESS_PREFIX}%",),
+    ).fetchone()
+    return row if row else None
+
+
+def latest_update_action(conn: sqlite3.Connection) -> tuple[str, str, str] | None:
+    if not table_exists(conn, "update_history"):
+        return None
+    row = conn.execute(
+        """
+        SELECT checked_at, coverage_end, action_required
+        FROM update_history
+        WHERE action_required IS NOT NULL AND TRIM(action_required) != ''
+        ORDER BY checked_at DESC, id DESC
+        LIMIT 1
+        """
+    ).fetchone()
+    return row if row else None
+
+
 def run_checks() -> list[CheckResult]:
     results: list[CheckResult] = []
 
@@ -145,6 +190,37 @@ def run_checks() -> list[CheckResult]:
             else:
                 level = "ok" if count > 0 else "warn"
                 add(results, level, f"591 相關資料表筆數：{table}", f"{count:,} 筆")
+
+        marker = latest_success_marker(conn)
+        if marker:
+            checked_at, coverage_end, action_required = marker
+            window = action_required.replace(SUCCESS_PREFIX, "", 1)
+            due_window = latest_due_window(datetime.now()).isoformat()
+            level = "ok" if window >= due_window else "warn"
+            add(
+                results,
+                level,
+                "實價登錄旬更成功標記",
+                f"窗口 {window}，寫入 {checked_at}，資料覆蓋至 {coverage_end}",
+            )
+        else:
+            add(results, "warn", "找不到實價登錄旬更成功標記", "update_history 無 monthly_update_success")
+
+        latest_action = latest_update_action(conn)
+        if latest_action:
+            checked_at, coverage_end, action_required = latest_action
+            if action_required.startswith("official_period_not_available:"):
+                period = action_required.split(":", 1)[1]
+                add(
+                    results,
+                    "warn",
+                    "最新旬更狀態：官方期別尚未釋出",
+                    f"{period}，寫入 {checked_at}，資料覆蓋至 {coverage_end}",
+                )
+            elif action_required.startswith(SUCCESS_PREFIX):
+                add(results, "ok", "最新旬更狀態", action_required)
+            elif action_required != "none":
+                add(results, "warn", "最新旬更狀態", action_required)
     finally:
         conn.close()
 
@@ -159,7 +235,7 @@ def run_checks() -> list[CheckResult]:
         if latest_log:
             add(results, "ok", "最近 monthly_update log 存在", latest_log.name)
         else:
-            add(results, "warn", "找不到 monthly_update log")
+            add(results, "ok", "沒有 monthly_update log", "已改以 update_history 成功標記作為主要依據")
     else:
         add(results, "warn", "logs/ 目錄不存在", str(LOG_DIR))
 
@@ -180,10 +256,10 @@ def run_checks() -> list[CheckResult]:
 
 def final_status(results: list[CheckResult]) -> tuple[str, str]:
     if any(r.level == "error" for r in results):
-        return "有錯誤", "先修正 ❌ 錯誤項目，再執行月更新或 Telegram 推播。"
+        return "有錯誤", "先修正 ❌ 錯誤項目，再執行實價旬更或 Telegram 推播。"
     if any(r.level == "warn" for r in results):
         return "有警告", "先確認 ⚠️ 警告項目是否符合預期；若是新環境，通常先補資料或建立快照。"
-    return "正常", "可執行月更新流程，或依需求測試 591 摘要與實價雷達推播。"
+    return "正常", "可執行實價旬更流程，或依需求測試 591 摘要與實價雷達推播。"
 
 
 def main() -> int:

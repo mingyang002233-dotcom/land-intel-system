@@ -25,6 +25,9 @@ _SSL_CTX = ssl.create_default_context()
 _SSL_CTX.check_hostname = False
 _SSL_CTX.verify_mode    = ssl.CERT_NONE
 
+PAGE_SIZE = 2
+MAX_ITEMS = 5
+
 
 def _load_env() -> dict:
     env = {}
@@ -88,6 +91,33 @@ def _send_photo(token: str, chat_id: str, img_path: Path, caption: str = '') -> 
         return False
 
 
+def _load_candidates(folder: Path) -> list[dict]:
+    path = folder / 'candidate_news.json'
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _chunk(items: list[dict], size: int) -> list[list[dict]]:
+    return [items[i:i + size] for i in range(0, len(items), size)]
+
+
+def _format_item(item: dict, idx: int) -> str:
+    title = str(item.get('title') or '未命名新聞')
+    link = str(item.get('link') or item.get('google_link') or '')
+    bucket = str(item.get('bucket') or '土地情報')
+    source = str(item.get('src_name') or item.get('src_url') or '未標示來源')
+    return (
+        f'{idx}. {title}\n'
+        f'主題：{bucket}｜來源：{source}\n'
+        f'連結：{link or "未提供"}'
+    )
+
+
 # ── 推播單則貼文 ──────────────────────────────────────────
 
 def _push_one(token: str, chat_id: str, rank: int, folder: Path) -> bool:
@@ -98,25 +128,36 @@ def _push_one(token: str, chat_id: str, rank: int, folder: Path) -> bool:
 
     kw      = folder.name.split('_', 2)[-1]   # post_01_航空城 → 航空城
     preview_txt = _read('telegram_preview.txt')
-    candidates_txt = _read('candidate_summary.txt')
+    candidates = _load_candidates(folder)[:MAX_ITEMS]
 
     # ── 1. 標頭訊息 ──
     header = (
         f'━━━━━━━━━━━━━━━━━━━━━\n'
-        f'【今日新聞圖文 Review #{rank}】\n\n'
-        f'資料夾：{kw}\n'
+        f'【每日土地新聞／政策審核快訊 #{rank}】\n\n'
+        f'主題：{kw}\n'
+        f'候選：{len(candidates)} 則（每日精選）\n'
         f'━━━━━━━━━━━━━━━━━━━━━\n'
-        f'只供審核，不會自動發布 FB / IG'
+        f'只供 Telegram 審核，不會自動發布 FB / IG'
     )
     _send_message(token, chat_id, header)
 
-    # ── 2. Telegram preview ──
+    # ── 2. 總覽 ──
     if preview_txt:
-        _send_message(token, chat_id, preview_txt[:3900])
+        _send_message(token, chat_id, preview_txt[:1800])
 
-    # ── 3. 候選摘要 ──
-    if candidates_txt:
-        _send_message(token, chat_id, f'📋 候選摘要：\n\n{candidates_txt[:3500]}')
+    # ── 3. 高價值候選分頁 ──
+    if candidates:
+        pages = _chunk(candidates, PAGE_SIZE)
+        total_pages = len(pages)
+        for page_idx, page in enumerate(pages, 1):
+            body_lines = [f'📌 今日高價值土地情報（{page_idx}/{total_pages}）', '']
+            for item_idx, item in enumerate(page, 1):
+                global_idx = (page_idx - 1) * PAGE_SIZE + item_idx
+                body_lines.append(_format_item(item, global_idx))
+                body_lines.append('')
+            _send_message(token, chat_id, '\n'.join(body_lines).strip()[:3900])
+    else:
+        _send_message(token, chat_id, '📌 今日沒有可用的高價值候選新聞。')
 
     print(f'  ✅ #{rank} {kw} 推播完成')
     return True
@@ -147,10 +188,11 @@ def push_review(target_date: date = None) -> bool:
 
     # 總覽訊息
     overview = (
-        f'🏭 老蕭 LAND AI 內容工廠 v1\n'
+        f'🏭 老蕭 LAND 每日土地新聞／政策審核快訊\n'
         f'📅 {d.strftime("%Y/%m/%d")}\n\n'
-        f'今日主文：1 則\n'
-        f'另附候選摘要供審核。\n'
+        f'今日會推送 3~5 則高價值土地情報。\n'
+        f'優先主題：區段徵收、市地重劃、航空城、捷運、重大政策、建商布局。\n'
+        f'每頁約 2 則，避免訊息過長。\n'
         f'不會自動發布 FB / IG。'
     )
     _send_message(token, chat_id, overview)

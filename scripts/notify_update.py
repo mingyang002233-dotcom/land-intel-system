@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 notify_update.py
-月更新完成後發送 Telegram 摘要通知。
+實價登錄旬更完成後發送 Telegram 摘要通知。
 由 monthly_update.sh 呼叫，也可單獨執行。
 """
 import json
@@ -140,7 +140,7 @@ def main():
     else:
         warn_section = '\n✅ 無待處理警告'
 
-    msg = f"""📦 LAND 月更新 — {roc}年{today.month}月{today.day}日
+    msg = f"""📦 LAND 實價旬更 — {roc}年{today.month}月{today.day}日
 
 DB 總筆數：{stats['total']:,}
 最新交易日期：{stats['max_date']}
@@ -149,7 +149,8 @@ DB 總筆數：{stats['total']:,}
 {year_lines}
 {warn_section}
 
-下次窗口：每月 2 / 12 / 22 號 08:30 自動執行"""
+自動檢查：每月 1/2/3、11/12/13、21/22/23
+發布日先試；若官方清單尚未釋出，後兩天自動補跑。"""
 
     ok = send_telegram(token, chat_id, msg)
     print('Telegram 通知 OK' if ok else 'Telegram 通知 FAIL')
