@@ -40,7 +40,7 @@ FORBIDDEN_SHEETS = {
 
 # ── 欄位對應（header-name based，不依賴欄位順序）──────────────────
 # 欄名 → (db_col, action)
-# action: keep / skip / masked_id / full_id / phone
+# action: keep / skip / masked_id / full_id / identity_auto / phone
 # aliases: 新舊 Excel 欄名不同但語意相同的，統一對應到同一 db_col
 HEADER_MAP: dict[str, tuple[str | None, str]] = {
     '更新日期':        ('updated_at',      'keep'),
@@ -50,6 +50,7 @@ HEADER_MAP: dict[str, tuple[str | None, str]] = {
     '地區':           ('district',        'keep'),
     '地段':           ('section_raw',     'keep'),
     '小段':           ('sub_section',     'keep'),
+    '統一格式的地號':   ('land_no_raw',     'keep'),
     '地號':           ('land_no_raw',     'keep'),
     '公告現值':        ('announced_value', 'keep'),
     '次序':           ('reg_seq',         'keep'),
@@ -62,6 +63,8 @@ HEADER_MAP: dict[str, tuple[str | None, str]] = {
     '統一編號遮罩':     ('owner_id_masked', 'masked_id'),  # alias
     '統一編號（完整）':  ('owner_id_full',   'full_id'),
     '統一編號完整':     ('owner_id_full',   'full_id'),    # alias
+    '統一編號':        (None,              'identity_auto'),  # 大總表 legacy duplicate column
+    '統一編號.1':      (None,              'identity_auto'),  # synthesized by build_col_index_map()
     '郵遞區號':        ('postal_code',     'keep'),
     '住址':           ('address',         'keep'),
     '已售出':         ('is_sold',         'keep'),
@@ -100,15 +103,37 @@ def build_col_index_map(header_row: list) -> dict[str, int]:
     回傳 {col_name: index}，並驗證必要欄位是否存在。
     """
     col_map = {}
+    seen: dict[str, int] = {}
     for i, h in enumerate(header_row):
         name = str(h).strip() if h is not None else ''
         if name:
-            col_map[name] = i
+            n = seen.get(name, 0)
+            seen[name] = n + 1
+            key = name if n == 0 else f"{name}.{n}"
+            col_map[key] = i
 
     missing = [h for h in REQUIRED_HEADERS if h not in col_map]
     if missing:
         raise ValueError(f'Excel 缺少必要欄位：{missing}，停止匯入。')
     return col_map
+
+
+def apply_excel_fill_down(cells: list, col_map: dict[str, int], carry: dict[str, str | None]) -> list:
+    """
+    Handle merged-cell style legacy Excel rows.
+
+    大總表常用合併儲存格顯示縣市；openpyxl 只會在合併區第一列讀到值，
+    後續列會是空白。匯入前需沿用上一個非空縣市，避免 land_match_key 少縣市。
+    """
+    city_idx = col_map.get('縣市')
+    if city_idx is None or city_idx >= len(cells):
+        return cells
+    city = _clean(cells[city_idx])
+    if city:
+        carry['縣市'] = city
+    elif carry.get('縣市'):
+        cells[city_idx] = carry['縣市']
+    return cells
 
 
 # ── Normalize ────────────────────────────────────────────────────
@@ -137,6 +162,8 @@ def normalize_land_no(raw: str | None) -> str:
     s = re.sub(r'[^\d\-]', '', s)
     if not s:
         return ''
+    if '-' not in s and re.fullmatch(r'\d{8}', s):
+        return f'{s[:4]}-{s[4:]}'
     parts = s.split('-')
     try:
         main = int(parts[0]) if parts[0] else 0
@@ -162,6 +189,53 @@ def make_owner_key(owner_id_full: str | None, owner_name: str | None,
     if not src or src == '|':
         return ''
     return hashlib.sha256(src.encode()).hexdigest()[:16]
+
+
+def _is_full_person_id(s: str) -> bool:
+    return bool(re.fullmatch(r'[A-Z][12]\d{8}', s.strip().upper()))
+
+
+def _is_full_company_id(s: str) -> bool:
+    return bool(re.fullmatch(r'\d{8}', s.strip()))
+
+
+def _masked_strength(s: str | None) -> int:
+    if not s:
+        return 0
+    s = s.strip().upper()
+    if '*' in s:
+        return 3
+    if re.fullmatch(r'[A-Z]\d{4}', s):
+        return 2
+    return 1
+
+
+def assign_identity_value(rec: dict, val: str | None) -> None:
+    """Route legacy/current identity values without treating compact masks as full IDs."""
+    s = _clean(val)
+    if not s:
+        return
+    s = s.upper()
+    if _is_full_person_id(s) or _is_full_company_id(s):
+        if not rec.get('owner_id_full'):
+            rec['owner_id_full'] = s
+        return
+
+    current = rec.get('owner_id_masked')
+    if not current or _masked_strength(s) > _masked_strength(current):
+        rec['owner_id_masked'] = s
+
+
+def has_meaningful_row_data(rec: dict) -> bool:
+    """Reject formatting/blank rows that may have only fill-down city or formula land_no."""
+    if not _clean(rec.get('district')) or not _clean(rec.get('section_raw')):
+        return False
+    fields = [
+        'sub_section',
+        'owner_name', 'owner_id_masked', 'owner_id_full', 'address',
+        'reg_date', 'reg_reason',
+    ]
+    return any(_clean(rec.get(f)) for f in fields)
 
 
 def calc_actual_area(total, numer, denom) -> float | None:
@@ -275,6 +349,19 @@ INSERT INTO land_master (
 )
 """
 
+INSERT_BIND_KEYS = [
+    'updated_at', 'zone_type', 'location_tag', 'city', 'district',
+    'section_raw', 'sub_section', 'land_no_raw',
+    'announced_value', 'reg_seq', 'reg_date', 'cause_date', 'reg_reason',
+    'owner_name', 'owner_id_masked', 'owner_id_full',
+    'postal_code', 'address', 'is_sold',
+    'share_denom', 'share_numer', 'total_area_ping',
+    'ownership_range', 'note', 'purchase_price', 'phone',
+    'normalized_section', 'normalized_land_no',
+    'land_match_key', 'owner_key', 'event_key', 'row_hash', 'actual_owned_area',
+    'source_row',
+]
+
 UPDATE_SQL = """
 UPDATE land_master SET
     updated_at         = :updated_at,
@@ -351,9 +438,17 @@ def parse_row(cells: list, row_idx: int,
         elif action == 'phone':
             if val:
                 phones.append(val)
+        elif action == 'identity_auto':
+            assign_identity_value(rec, val)
         elif action in ('masked_id', 'full_id', 'keep'):
             if db_col not in seen_db_col:
-                rec[db_col] = val
+                if action == 'masked_id':
+                    assign_identity_value(rec, val)
+                elif action == 'full_id':
+                    if val:
+                        rec[db_col] = val.strip().upper()
+                else:
+                    rec[db_col] = val
                 seen_db_col.add(db_col)
 
     rec['phone'] = '、'.join(phones) if phones else None
@@ -383,11 +478,13 @@ def parse_row(cells: list, row_idx: int,
     rec['land_match_key']     = make_land_match_key(city, district, norm_sec, norm_no)
     rec['owner_key']          = make_owner_key(
         rec.get('owner_id_full'), rec.get('owner_name'), rec.get('owner_id_masked'))
+    rec['source_row'] = row_idx
     rec['actual_owned_area']  = calc_actual_area(
         rec.get('total_area_ping'), rec.get('share_numer'), rec.get('share_denom'))
     rec['event_key']          = make_event_key(rec)
     rec['row_hash']           = make_row_hash(rec)
-    rec['source_row'] = row_idx
+    for key in INSERT_BIND_KEYS:
+        rec.setdefault(key, None)
 
     return rec
 
@@ -420,6 +517,8 @@ def make_event_key(rec: dict) -> str:
     """
     lmk = rec.get('land_match_key') or ''
     okey = rec.get('owner_key') or ''
+    if not has_meaningful_row_data(rec):
+        return ''
     has_land_no = bool((rec.get('land_no_raw') or '').strip())
     parts = [
         lmk,
@@ -525,7 +624,7 @@ def analyze_event_key(records: list[dict]):
             break
 
     print('━' * 60)
-    print(f'✅ 確認無誤後，執行正式匯入（不帶 --analyze）即可重建 DB。')
+    print(f'✅ 這只是事件鍵分析；正式匯入前仍必須先跑 dry-run 影響報告、備份 DB，並保護既有封存狀態。')
     print('━' * 60)
 
 
@@ -564,12 +663,16 @@ def run_import(xlsx_path: Path, db_path: Path, dry_run: bool = False,
     records      = []
     errors       = []
     lookup_set: set[tuple] = set()
+    fill_down: dict[str, str | None] = {}
 
     for row_idx, row in enumerate(rows, start=2):
         if all(v is None for v in row):
             continue   # 跳過全空列
         try:
-            rec = parse_row(list(row), row_idx, col_map=col_map)
+            cells = apply_excel_fill_down(list(row), col_map, fill_down)
+            rec = parse_row(cells, row_idx, col_map=col_map)
+            if not has_meaningful_row_data(rec):
+                continue
             records.append(rec)
             # lookup 資料
             lk = (rec.get('city') or '', rec.get('district') or '',
@@ -809,6 +912,12 @@ def main():
         print(f'   請將「總表.xlsx」放置於：{xlsx}')
         sys.exit(1)
 
+    if xlsx.resolve() == DEFAULT_XLSX.resolve():
+        print('❌ 老蕭LAND_MASTER.xlsx 目前只作標頭/格式範本，內容列不作為資料來源。')
+        print('   若要匯入歷史清冊，請用 --file 指定真正來源 Excel。')
+        print('   例如：python3 scripts/import_land_master.py --dry-run --file /path/to/source.xlsx')
+        sys.exit(1)
+
     if args.analyze:
         # 只讀解析 + 分析，完全不寫入
         res = run_import(xlsx, db, dry_run=True)
@@ -822,10 +931,14 @@ def main():
         hdr = list(next(it))
         _cm = build_col_index_map(hdr)
         recs = []
+        _fill_down: dict[str, str | None] = {}
         for row_idx, row in enumerate(it, start=2):
             if all(v is None for v in row): continue
             try:
-                recs.append(parse_row(list(row), row_idx, col_map=_cm))
+                cells = apply_excel_fill_down(list(row), _cm, _fill_down)
+                rec = parse_row(cells, row_idx, col_map=_cm)
+                if has_meaningful_row_data(rec):
+                    recs.append(rec)
             except Exception:
                 pass
         wb.close()

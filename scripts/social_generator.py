@@ -11,20 +11,26 @@ social_generator.py — 老蕭 LAND 土地戰情內容工廠 v2
 """
 
 import argparse
+import email.utils
+import hashlib
 import html
 import json
 import re
+import sqlite3
 import ssl
 import sys
+import time
 import urllib.parse
 import urllib.request
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from difflib import SequenceMatcher
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_ROOT  = PROJECT_ROOT / 'outputs' / 'social'
 REVIEW_ROOT  = OUTPUT_ROOT / 'review_queue'
+DB_PATH      = PROJECT_ROOT / 'db' / 'land_intel.db'
 
 _SSL_CTX = ssl.create_default_context()
 _SSL_CTX.check_hostname = False
@@ -48,39 +54,30 @@ GRAY       = (160, 160, 170)
 RED_ALERT  = (180, 40,  40)
 
 # ── 新聞主題定義 ──────────────────────────────────────────
-# 這些是搜尋來源桶，輸出時會合併成同一個「土地開發新聞」候選池。
+# 目前只保留老蕭要做內容的四個主桶：建地、農地、區段徵收、市地重劃。
 # 591、實價登錄、radar、listings 留在獨立流程。
 _TOPICS = [
     {
-        'id':       '政府公告',
-        'queries':  ['土地開發 政府公告', '都市計畫 公告', '土地徵收 公告'],
-        'label':    '政府公告',
-        'why':      '政府公告是土地開發流程中最具效力的訊號，包含公開展覽、核定、徵收、重劃與重大建設程序，會影響土地使用條件與開發時程。',
-        'impact':   '觀察公告日期、法定程序階段、主管機關與後續審議節點；不推論受惠區、不推估行情。',
+        'id':       '建地',
+        'queries':  ['建地 都市計畫 新聞', '建築用地 開發 公告', '住宅區 土地 開發', '商業區 土地 開發'],
+        'label':    '建地題材',
+        'why':      '建地新聞適合觀察都市計畫、使用分區、公共設施與開發許可變化，能整理成土地知識型圖文。',
+        'impact':   '只整理區域、分區、程序與官方來源；不推論價格、不暗示買賣時機。',
         'platform': 'FB + IG',
-        'hashtags': ['#政府公告', '#土地政策', '#都市計畫', '#土地開發', '#老蕭LAND'],
+        'hashtags': ['#建地', '#都市計畫', '#土地開發', '#使用分區', '#老蕭LAND'],
     },
     {
-        'id':       '土地開發',
-        'queries':  ['土地開發 新聞', '產業園區 開發', '重大開發案 土地'],
-        'label':    '土地開發新聞',
-        'why':      '土地開發新聞能反映政府或大型公共建設的方向，包含產業園區、交通建設與整體開發計畫，是判斷區域長線題材的重要來源。',
-        'impact':   '觀察開發案是否已有主管機關、法定公告、核定文件、招商或動工時程；未確認前不延伸區域受惠判斷。',
-        'platform': 'FB（在地社群）+ IG',
-        'hashtags': ['#土地開發', '#產業園區', '#公共建設', '#區域發展', '#土地政策'],
-    },
-    {
-        'id':       '都市計畫',
-        'queries':  ['都市計畫 變更', '都市計畫 公告', '國土計畫 土地'],
-        'label':    '都市計畫變更',
-        'why':      '都市計畫變更是土地使用分區與公共設施配置調整的法定程序，從公開展覽到核定都可能改變土地可利用強度。',
-        'impact':   '觀察計畫名稱、公開展覽或核定階段、土地使用分區變更內容與主管機關文件；不推論價格結果。',
+        'id':       '農地',
+        'queries':  ['農地 政策 新聞', '農業用地 變更 公告', '特定農業區 變更', '農地 工廠 管制'],
+        'label':    '農地題材',
+        'why':      '農地新聞適合整理農業用地管制、變更限制、違規使用與政策方向，做成實務提醒型內容。',
+        'impact':   '觀察農地使用限制、主管機關公告與法規變動；不把農地新聞包裝成投資暗示。',
         'platform': 'FB + IG',
-        'hashtags': ['#都市計畫', '#土地變更', '#國土計畫', '#使用分區', '#土地政策'],
+        'hashtags': ['#農地', '#農業用地', '#土地法規', '#農地政策', '#老蕭LAND'],
     },
     {
         'id':       '區段徵收',
-        'queries':  ['區段徵收', '土地徵收補償', '重劃徵收'],
+        'queries':  ['區段徵收 公告', '區段徵收 抵價地', '土地徵收 補償 公告', '區段徵收 配地'],
         'label':    '區段徵收政策',
         'why':      '區段徵收涉及土地取得、補償、抵價地與公共設施開闢程序，需以主管機關公告與法定文件為準。',
         'impact':   '觀察徵收範圍、補償基準、抵價地比例、聽證或公告期程；不推論周邊行情。',
@@ -89,21 +86,12 @@ _TOPICS = [
     },
     {
         'id':       '市地重劃',
-        'queries':  ['市地重劃', '自辦重劃', '市地重劃公告'],
+        'queries':  ['市地重劃 公告', '自辦重劃 公告', '市地重劃 分配', '重劃會 解散'],
         'label':    '市地重劃動態',
         'why':      '市地重劃涉及土地交換分合、公共設施負擔、重劃負擔與分配結果，需追蹤公告與審議進度。',
         'impact':   '觀察重劃範圍、負擔比例、分配草案、異議期與主管機關公告；不推論價格或交易時機。',
         'platform': 'FB + IG',
         'hashtags': ['#市地重劃', '#自辦重劃', '#重劃區', '#都市發展', '#土地政策'],
-    },
-    {
-        'id':       '交通建設',
-        'queries':  ['捷運 建設 土地', '交通建設 土地開發', '捷運聯開 公告'],
-        'label':    '捷運/交通建設',
-        'why':      '捷運與交通建設會改變可達性與生活圈邊界，聯合開發、站區開發與路網核定都會牽動周邊土地使用價值。',
-        'impact':   '觀察路線核定、站點位置公告、環評、用地取得、招標與動工節點；不標示未確認的精準受惠位置。',
-        'platform': 'FB + IG',
-        'hashtags': ['#捷運建設', '#交通建設', '#聯合開發', '#公共建設', '#土地開發'],
     },
 ]
 
@@ -112,10 +100,10 @@ _TOPIC_MAP = {t['id']: t for t in _TOPICS}
 _DAILY_NEWS_TOPIC = {
     'id':       '每日新聞',
     'label':    '每日土地新聞主文',
-    'why':      '本則主文是從今日共同新聞池排序後選出的候選，來源範圍包含政府公告、都市計畫、區段徵收、市地重劃與捷運/交通建設。',
+    'why':      '本則主文是從今日四大新聞池排序後選出的候選，來源範圍限定為建地、農地、區段徵收與市地重劃。',
     'impact':   '只整理來源事實、發布時間與程序節點；不推論受惠區、不推估行情、不標示未確認精準位置。',
     'platform': 'FB + IG',
-    'hashtags': ['#土地開發新聞', '#政府公告', '#都市計畫', '#區段徵收', '#交通建設'],
+    'hashtags': ['#土地新聞', '#建地', '#農地', '#區段徵收', '#市地重劃'],
 }
 
 _BASE_HASHTAGS = ['#老蕭LAND', '#土地情報', '#土地政策', '#土地戰情']
@@ -141,6 +129,7 @@ _QUALITY_RULES = [
     '禁止模糊投資暗示。',
     '禁止未確認行情。',
     '必須附資料來源。',
+    '每日候選只收建地、農地、區段徵收、市地重劃四大主題。',
     '圖卡為生成摘要時必須標示「示意圖」。',
     '圖文不得出現不精準地圖位置；若無官方座標，不標示精準位置。',
 ]
@@ -153,6 +142,8 @@ _GRADE_LABELS = {
 }
 
 _LAOXIAO_KEYWORDS = {
+    '建地': 38, '建築用地': 34, '住宅區': 24, '商業區': 24,
+    '農地': 38, '農業用地': 34, '特定農業區': 32, '農地變建地': 34,
     '區段徵收': 35, '市地重劃': 34, '自辦重劃': 34, '重劃': 28,
     '補償費': 34, '抵價地': 34, '配地': 30, '捷運聯開': 32,
     '聯合開發': 28, '高鐵': 26, '台鐵': 24, '科學園區': 32,
@@ -162,6 +153,7 @@ _LAOXIAO_KEYWORDS = {
 }
 
 _DEVELOPMENT_KEYWORDS = {
+    '建地': 30, '建築用地': 28, '農地': 30, '農業用地': 28,
     '區段徵收': 30, '市地重劃': 28, '自辦重劃': 28,
     '補償費': 28, '抵價地': 28, '配地': 24, '土地開發': 22,
     '聯合開發': 24, '捷運': 20, '高鐵': 20, '台鐵': 18,
@@ -172,13 +164,239 @@ _DEVELOPMENT_KEYWORDS = {
 _SOCIAL_KEYWORDS = {
     '補償費': 18, '所有權人': 16, '地主': 16, '公聽會': 14,
     '徵求意見': 12, '聽證': 12, '公告': 8, '核定': 8,
-    '開標': 6, '招商': 6,
+    '開標': 6, '招商': 6, '變更': 10, '管制': 10, '分配': 10,
 }
 
 _LOW_VALUE_KEYWORDS = {
     '圖書館': 22, '機關用地': 16, '布告欄': 20, '紙圖': 14,
     '小型': 10, '例行': 10, '標售': 10,
 }
+
+
+# ═══════════════════════════════════════════════════════════
+# SQLite 留存（Layer 3 市場情報，不寫回主清冊）
+# ═══════════════════════════════════════════════════════════
+
+def _init_news_db(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS news_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_date TEXT NOT NULL,
+        fetched_at TEXT NOT NULL,
+        total_raw INTEGER NOT NULL DEFAULT 0,
+        total_candidates INTEGER NOT NULL DEFAULT 0,
+        selected_title TEXT,
+        selected_url TEXT,
+        review_folder TEXT,
+        status TEXT NOT NULL DEFAULT 'ok',
+        error_message TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS news_articles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        article_hash TEXT NOT NULL UNIQUE,
+        first_seen_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        run_date TEXT NOT NULL,
+        title TEXT NOT NULL,
+        url TEXT,
+        google_url TEXT,
+        source_name TEXT,
+        source_url TEXT,
+        published_raw TEXT,
+        bucket TEXT,
+        laoxiao_score INTEGER,
+        development_score INTEGER,
+        social_score INTEGER,
+        official_score INTEGER,
+        low_value_penalty INTEGER,
+        quality_grade TEXT,
+        publish_recommendation TEXT,
+        candidate_rank INTEGER,
+        selected_main INTEGER NOT NULL DEFAULT 0,
+        ai_analysis_status TEXT NOT NULL DEFAULT 'pending',
+        ai_summary TEXT,
+        ai_action TEXT,
+        raw_json TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_news_articles_run_date
+        ON news_articles(run_date);
+    CREATE INDEX IF NOT EXISTS idx_news_articles_bucket
+        ON news_articles(bucket);
+    CREATE INDEX IF NOT EXISTS idx_news_articles_score
+        ON news_articles(laoxiao_score DESC);
+    """)
+
+
+def _article_hash(item: dict) -> str:
+    key = '|'.join([
+        item.get('title', '').strip(),
+        item.get('link', '').strip(),
+        item.get('google_link', '').strip(),
+    ])
+    return hashlib.sha1(key.encode('utf-8')).hexdigest()
+
+
+def _recent_main_story_keys(today: date, days: int = 7) -> set[str]:
+    """Titles selected as main recently, used only to rotate the daily main story."""
+    if not DB_PATH.exists():
+        return set()
+    cutoff = today - timedelta(days=days)
+    conn = sqlite3.connect(str(DB_PATH))
+    try:
+        _init_news_db(conn)
+        rows = conn.execute(
+            """
+            SELECT selected_title
+            FROM news_runs
+            WHERE run_date >= ?
+              AND run_date < ?
+              AND status = 'ok'
+              AND COALESCE(selected_title, '') <> ''
+            """,
+            (cutoff.isoformat(), today.isoformat()),
+        ).fetchall()
+    finally:
+        conn.close()
+    return {_story_title_key(row[0]) for row in rows if _story_title_key(row[0])}
+
+
+def _save_news_run(d: date, total_raw: int, entry: dict | None,
+                   review_folder: Path | None, status: str = 'ok',
+                   error_message: str = '') -> None:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    now = datetime.now().isoformat(timespec='seconds')
+    conn = sqlite3.connect(str(DB_PATH))
+    try:
+        _init_news_db(conn)
+        main = (entry or {}).get('main') if entry else None
+        candidates = (entry or {}).get('candidates', []) if entry else []
+        conn.execute(
+            """
+            INSERT INTO news_runs
+                (run_date, fetched_at, total_raw, total_candidates,
+                 selected_title, selected_url, review_folder, status, error_message)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                d.isoformat(),
+                now,
+                total_raw,
+                len(candidates),
+                (main or {}).get('title', ''),
+                (main or {}).get('link', ''),
+                str(review_folder) if review_folder else '',
+                status,
+                error_message,
+            ),
+        )
+        if entry:
+            quality = _quality_profile(entry)
+            main_hash = _article_hash(main or {}) if main else ''
+            for rank, item in enumerate(candidates, 1):
+                h = _article_hash(item)
+                is_main = 1 if h == main_hash else 0
+                payload = json.dumps(item, ensure_ascii=False)
+                conn.execute(
+                    """
+                    INSERT INTO news_articles (
+                        article_hash, first_seen_at, last_seen_at, run_date,
+                        title, url, google_url, source_name, source_url,
+                        published_raw, bucket, laoxiao_score, development_score,
+                        social_score, official_score, low_value_penalty,
+                        quality_grade, publish_recommendation, candidate_rank,
+                        selected_main, raw_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(article_hash) DO UPDATE SET
+                        last_seen_at=excluded.last_seen_at,
+                        run_date=excluded.run_date,
+                        url=excluded.url,
+                        google_url=excluded.google_url,
+                        bucket=excluded.bucket,
+                        laoxiao_score=excluded.laoxiao_score,
+                        development_score=excluded.development_score,
+                        social_score=excluded.social_score,
+                        official_score=excluded.official_score,
+                        low_value_penalty=excluded.low_value_penalty,
+                        quality_grade=excluded.quality_grade,
+                        publish_recommendation=excluded.publish_recommendation,
+                        candidate_rank=excluded.candidate_rank,
+                        selected_main=excluded.selected_main,
+                        raw_json=excluded.raw_json
+                    """,
+                    (
+                        h,
+                        now,
+                        now,
+                        d.isoformat(),
+                        item.get('title', ''),
+                        item.get('link', ''),
+                        item.get('google_link', ''),
+                        item.get('src_name', ''),
+                        item.get('src_url', ''),
+                        item.get('pub', ''),
+                        item.get('bucket', ''),
+                        item.get('laoxiao_score'),
+                        item.get('development_score'),
+                        item.get('social_score'),
+                        item.get('official_score'),
+                        item.get('low_value_penalty'),
+                        quality['grade'],
+                        quality['publish'],
+                        rank,
+                        is_main,
+                        payload,
+                    ),
+                )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _gen_ai_work_order(entry: dict, today: date) -> str:
+    main = entry.get('main') or entry['news'][0]
+    candidates = entry.get('candidates', [])
+    items = []
+    for i, item in enumerate(candidates, 1):
+        items.append('\n'.join([
+            f'{i}. {item.get("title", "")}',
+            f'   來源：{item.get("src_name") or item.get("src_url") or "未標示來源"}',
+            f'   類型：{item.get("bucket", "")}',
+            f'   分數：{item.get("laoxiao_score", 0)}',
+            f'   網址：{item.get("link") or item.get("google_link") or ""}',
+        ]))
+    return '\n'.join([
+        f'# AI 新聞情報分析任務｜{today.isoformat()}',
+        '',
+        '請下一個 AI 先看本檔，再看同資料夾的 `candidate_news.json`、`quality.json`、`daily_news_index.html`。',
+        '',
+        '## 任務目標',
+        '',
+        '- 判斷今天候選新聞是否值得提醒老蕭。',
+        '- 不要腦補受惠區、行情或投資結論。',
+        '- 只根據來源標題、來源網址、官方性與既有分數做初步分析。',
+        '- 若需要深入，先請使用者同意再上網讀全文。',
+        '',
+        '## 請輸出',
+        '',
+        '1. 今日最重要的 1 則新聞與原因。',
+        '2. 每則候選的風險等級：官方公告 / 多來源新聞 / 市場消息 / 不建議使用。',
+        '3. 對老蕭土地情報工作的可能用途：追蹤、週報、短影音題材、或忽略。',
+        '4. 若要交給 Claude/Codex 接續工作，請寫成明確待辦。',
+        '',
+        '## 今日主文',
+        '',
+        f'- 標題：{main.get("title", "")}',
+        f'- 來源：{main.get("src_name") or main.get("src_url") or "未標示來源"}',
+        f'- 網址：{main.get("link") or main.get("google_link") or ""}',
+        f'- 入選理由：{_candidate_reason(main)}',
+        '',
+        '## 候選清單',
+        '',
+        '\n\n'.join(items),
+    ])
 
 
 # ═══════════════════════════════════════════════════════════
@@ -260,8 +478,14 @@ def _resolve_news_url(url: str) -> str:
 # ═══════════════════════════════════════════════════════════
 
 _WEIGHT = {
-    '政府公告': 5, '土地開發': 4, '都市計畫': 5,
-    '區段徵收': 5, '市地重劃': 4, '交通建設': 4,
+    '建地': 5, '農地': 5, '區段徵收': 6, '市地重劃': 6,
+}
+
+_CONTENT_ANGLES = {
+    '建地': '可做「建地/分區/開發條件」圖文，重點放在程序、分區與官方來源。',
+    '農地': '可做「農地使用與法規提醒」圖文，重點放在限制、變更與常見誤區。',
+    '區段徵收': '可做「徵收流程、補償、抵價地」圖文，重點放在時間軸與地主權益。',
+    '市地重劃': '可做「重劃流程、負擔比例、分配」圖文，重點放在制度解釋與風險提醒。',
 }
 
 def _rank_topics(news_map: dict[str, list[dict]]) -> list[dict]:
@@ -322,29 +546,158 @@ def _candidate_score(item: dict) -> tuple:
     )
 
 
-def _build_daily_entry(news_map: dict[str, list[dict]], candidate_limit: int = 5) -> dict | None:
+def _parse_pub_date(raw: str) -> date | None:
+    if not raw:
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+    except Exception:
+        return None
+    if dt is None:
+        return None
+    return dt.date()
+
+
+def _is_recent_news(item: dict, today: date, max_age_days: int = 14) -> bool:
+    pub_date = _parse_pub_date(str(item.get('pub') or '').strip())
+    # 無 pubDate 的新聞保留，避免誤砍官方來源或 RSS 不完整資料。
+    if pub_date is None:
+        return True
+    return pub_date >= (today - timedelta(days=max_age_days))
+
+
+def _story_title_key(title: str) -> str:
+    """新聞標題正規化，用來判斷同一題新聞不同來源的重複。"""
+    title = re.sub(r'\s+-\s+[^-]+$', '', title or '').strip()
+    if '|' in title:
+        parts = [p.strip() for p in title.split('|') if p.strip()]
+        if parts and len(parts[0]) <= 5 and len(parts) > 1:
+            title = parts[1]
+    title = re.sub(r'[，,。．、：:；;！!？?\s\-\(\)（）\[\]【】「」『』/／]', '', title)
+    title = re.sub(r'\d{1,2}/\d{1,2}', '', title)
+    return title
+
+
+def _bigrams(text: str) -> set[str]:
+    if len(text) < 2:
+        return {text} if text else set()
+    return {text[i:i + 2] for i in range(len(text) - 1)}
+
+
+_ANCHOR_STOPWORDS = {
+    '土地', '新聞', '公告', '說明', '召開', '進入', '周邊', '今天', '明天',
+    '昨日', '政府', '市府', '縣府', '中華', '日報', '自由', '時報',
+}
+
+
+def _story_anchor_terms(title: str) -> set[str]:
+    key = _story_title_key(title)
+    terms = set(re.findall(
+        r'[A-Z]\d+[A-Z]?|[A-Za-z]+\d+|[\u4e00-\u9fff]{2,8}(?:單元|站|路|段|區|重劃區|重劃會|區段徵收|市地重劃|抵價地|配地|徵收|說明會)',
+        key,
+    ))
+    for keyword in [
+        '區段徵收', '市地重劃', '自辦重劃', '抵價地', '配地', '土地分配',
+        '徵收案', '重劃會', '重劃區',
+    ]:
+        if keyword in key:
+            terms.add(keyword)
+    return {t for t in terms if t and t not in _ANCHOR_STOPWORDS}
+
+
+def _is_same_story(a: dict, b: dict) -> bool:
+    if (a.get('bucket') or '') != (b.get('bucket') or ''):
+        return False
+    ak = _story_title_key(a.get('title', ''))
+    bk = _story_title_key(b.get('title', ''))
+    if not ak or not bk:
+        return False
+    ratio = SequenceMatcher(None, ak, bk).ratio()
+    aa, bb = _bigrams(ak), _bigrams(bk)
+    shared_bigrams = aa & bb
+    jaccard = len(shared_bigrams) / max(1, len(aa | bb))
+    anchors_a = _story_anchor_terms(a.get('title', ''))
+    anchors_b = _story_anchor_terms(b.get('title', ''))
+    shared_anchors = anchors_a & anchors_b
+    if len(shared_anchors) >= 2 and (ratio >= 0.42 or jaccard >= 0.24):
+        return True
+    if len(shared_bigrams) >= 7:
+        return True
+    if len(shared_bigrams) >= 5 and ratio >= 0.38:
+        return True
+    return ratio >= 0.56 or jaccard >= 0.38
+
+
+def _dedupe_story_candidates(ranked_items: list[dict], limit: int) -> tuple[list[dict], int]:
+    """同一新聞事件只保留最高分代表，避免 Telegram 候選被重複新聞洗版。"""
+    selected: list[dict] = []
+    duplicate_count = 0
+    for item in ranked_items:
+        duplicate_of = None
+        for chosen in selected:
+            if _is_same_story(item, chosen):
+                duplicate_of = chosen
+                break
+        if duplicate_of is not None:
+            duplicate_count += 1
+            sources = duplicate_of.setdefault('_duplicate_sources', [])
+            source = item.get('src_name') or item.get('src_url') or item.get('link') or '未標示來源'
+            if source and source not in sources:
+                sources.append(source)
+            duplicate_of['_duplicate_count'] = duplicate_of.get('_duplicate_count', 0) + 1
+            continue
+        selected.append(item)
+        if len(selected) >= limit:
+            break
+    return selected, duplicate_count
+
+
+def _build_daily_entry(news_map: dict[str, list[dict]], candidate_limit: int = 5,
+                       today: date | None = None) -> dict | None:
+    today = today or date.today()
     items = []
     seen_titles = set()
+    stale_filtered = 0
+    missing_pub_kept = 0
     for topic in _TOPICS:
         topic_id = topic['id']
         for item in news_map.get(topic_id, []):
             title = item.get('title', '')
             if not title or title in seen_titles:
                 continue
+            if not _is_recent_news(item, today=today, max_age_days=14):
+                stale_filtered += 1
+                continue
             seen_titles.add(title)
+            if _parse_pub_date(str(item.get('pub') or '').strip()) is None:
+                missing_pub_kept += 1
             enriched = dict(item)
             enriched['bucket'] = topic_id
             enriched.update(_score_item(enriched))
             items.append(enriched)
 
+    if stale_filtered:
+        print(f'  [news] 已過濾 {stale_filtered} 則超過 14 天的舊新聞')
+    if missing_pub_kept:
+        print(f'  [news] 保留 {missing_pub_kept} 則缺少 pubDate 的新聞')
+
     if not items:
         return None
 
     ranked_items = sorted(items, key=_candidate_score, reverse=True)
-    candidates = ranked_items[:candidate_limit]
+    candidates, duplicate_count = _dedupe_story_candidates(ranked_items, candidate_limit)
     for item in candidates:
         item['link'] = _resolve_candidate_url(item)
+
+    recent_main_keys = _recent_main_story_keys(today, days=7)
     main = candidates[0]
+    for item in candidates:
+        if _story_title_key(item.get('title', '')) not in recent_main_keys:
+            main = item
+            break
+    if main is not candidates[0]:
+        candidates = [main] + [item for item in candidates if item is not main]
+        print('  [news] 今日主文已避開最近 7 天重複主文')
     return {
         'topic': _DAILY_NEWS_TOPIC,
         'news': [main],
@@ -352,6 +705,7 @@ def _build_daily_entry(news_map: dict[str, list[dict]], candidate_limit: int = 5
         'candidates': candidates,
         'score': len(items),
         'count': len(items),
+        'duplicate_count': duplicate_count,
         'buckets': sorted({item['bucket'] for item in ranked_items}),
     }
 
@@ -451,6 +805,9 @@ def _candidate_reason(item: dict) -> str:
     bucket = item.get('bucket')
     if bucket:
         parts.append(f'命中「{bucket}」新聞篩選條件')
+        angle = _CONTENT_ANGLES.get(bucket)
+        if angle:
+            parts.append(angle)
     parts.append('已通過市場資料排除規則')
     return '；'.join(parts) + '。'
 
@@ -459,6 +816,7 @@ def _gen_candidate_summary(entry: dict, today: date) -> str:
     lines = [
         f'每日土地新聞候選摘要｜{today.strftime("%Y/%m/%d")}',
         f'新聞池總數：{entry["count"]} 則',
+        f'同題新聞合併：{entry.get("duplicate_count", 0)} 則',
         f'來源篩選桶：{", ".join(entry.get("buckets", [])) or "每日新聞池"}',
         '',
         '今日入選主文：',
@@ -495,7 +853,7 @@ def _gen_fb(entry: dict, today: date) -> str:
         f'建議發佈：{quality["publish"]}',
         '圖像標示：示意圖，非精準地圖位置',
         '',
-        f'📡 今日新聞池共 {count} 則候選；本篇為排序後入選主文。',
+        f'📡 今日新聞池共 {count} 則候選；已合併同題新聞 {entry.get("duplicate_count", 0)} 則；本篇為排序後入選主文。',
         '',
         '📰 今日入選主文',
     ]
@@ -619,7 +977,7 @@ def _gen_telegram_preview(entry: dict, today: date) -> str:
         f'發布時間：{published_at}',
         f'是否建議發佈：{quality["publish"]}',
         f'圖像標示：示意圖，非精準地圖位置',
-        f'新聞池：{entry["count"]} 則，保留前 {len(entry.get("candidates", []))} 則候選',
+        f'新聞池：{entry["count"]} 則，保留前 {len(entry.get("candidates", []))} 則候選，合併同題 {entry.get("duplicate_count", 0)} 則',
         '',
         '今日入選主文：',
     ]
@@ -706,7 +1064,7 @@ def _gen_daily_news_index(entry: dict, today: date) -> str:
 <body>
 <main>
   <h1>每日土地新聞索引</h1>
-  <div class="meta">日期：{today.strftime("%Y/%m/%d")}｜新聞池：{entry["count"]} 則｜保留候選：{len(entry.get("candidates", []))} 則</div>
+  <div class="meta">日期：{today.strftime("%Y/%m/%d")}｜新聞池：{entry["count"]} 則｜保留候選：{len(entry.get("candidates", []))} 則｜合併同題：{entry.get("duplicate_count", 0)} 則</div>
 
   <div class="section">今日主文</div>
   {block(main, '今日主文')}
@@ -831,14 +1189,32 @@ def generate(target_date: date = None, dry: bool = False,
 
     print('  抓取新聞中...')
 
-    news_map = _fetch_news()
-    total    = sum(len(v) for v in news_map.values())
+    news_map = {}
+    total = 0
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        news_map = _fetch_news()
+        total = sum(len(v) for v in news_map.values())
+        if total or attempt == attempts:
+            break
+        wait_seconds = 5 if dry else 20
+        print(f'  Google News RSS 回傳 0 則，{wait_seconds} 秒後重試（{attempt}/{attempts}）...')
+        time.sleep(wait_seconds)
     print(f'  新聞：共 {total} 則（{len(news_map)} 個主題有資料）\n')
 
-    daily_entry = _build_daily_entry(news_map)
+    daily_entry = _build_daily_entry(news_map, today=d)
 
     if not daily_entry:
         print('  ⚠️  今日無足夠新聞資料，請稍後重試')
+        if not dry:
+            _save_news_run(
+                d,
+                total,
+                None,
+                None,
+                status='no_candidates',
+                error_message='今日無足夠新聞資料',
+            )
         return
 
     selected = [daily_entry]
@@ -856,6 +1232,7 @@ def generate(target_date: date = None, dry: bool = False,
         tg_txt  = _gen_telegram_preview(entry, d)
         cand_txt = _gen_candidate_summary(entry, d)
         index_html = _gen_daily_news_index(entry, d)
+        ai_work_order = _gen_ai_work_order(entry, d)
         main_txt = '\n'.join([
             f'每日土地新聞主文｜{d.strftime("%Y/%m/%d")}',
             '',
@@ -882,6 +1259,7 @@ def generate(target_date: date = None, dry: bool = False,
         (folder / 'telegram_preview.txt').write_text(tg_txt, encoding='utf-8')
         (folder / 'candidate_summary.txt').write_text(cand_txt, encoding='utf-8')
         (folder / 'daily_news_index.html').write_text(index_html, encoding='utf-8')
+        (folder / 'AI_WORK_ORDER.md').write_text(ai_work_order, encoding='utf-8')
         (folder / 'main_draft.txt').write_text(main_txt, encoding='utf-8')
         (folder / 'candidate_news.json').write_text(
             json.dumps(entry.get('candidates', []), ensure_ascii=False, indent=2),
@@ -910,8 +1288,9 @@ def generate(target_date: date = None, dry: bool = False,
             }, ensure_ascii=False, indent=2),
             encoding='utf-8')
 
+        _save_news_run(d, total, entry, folder)
         print(f'\n  ✅ 存至：{folder}')
-        print(f'  檔案：telegram_preview.txt / candidate_summary.txt / daily_news_index.html / main_draft.txt / candidate_news.json / quality.json')
+        print(f'  檔案：telegram_preview.txt / candidate_summary.txt / daily_news_index.html / AI_WORK_ORDER.md / main_draft.txt / candidate_news.json / quality.json')
 
     print('\n' + '=' * 60)
     if not dry:
