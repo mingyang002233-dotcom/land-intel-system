@@ -16,6 +16,7 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+LAND_INTEL_DB = PROJECT_ROOT / "db" / "land_intel.db"
 
 
 @dataclass
@@ -25,6 +26,7 @@ class Check:
     ok_codes: set[int]
     must_contain: list[str] | None = None
     must_contain_any: list[str] | None = None
+    requires_land_intel_db: bool = False
 
 
 def existing_python_files() -> list[str]:
@@ -44,6 +46,11 @@ def existing_python_files() -> list[str]:
 
 
 def run_check(check: Check) -> bool:
+    if check.requires_land_intel_db and not LAND_INTEL_DB.exists():
+        print(f"[SKIP] {check.name}")
+        print(f"  private local DB not found: {LAND_INTEL_DB}")
+        return True
+
     missing_scripts = [
         arg for arg in check.cmd[1:]
         if arg.endswith(".py") and not (PROJECT_ROOT / arg).exists()
@@ -86,18 +93,20 @@ def main() -> int:
             [py, "-m", "py_compile", *existing_python_files()],
             {0},
         ),
-        Check("System health", [py, "scripts/system_health.py"], {0}, ["LAND 系統健康檢查"]),
+        Check("System health", [py, "scripts/system_health.py"], {0}, ["LAND 系統健康檢查"], requires_land_intel_db=True),
         Check(
             "Realprice guard status",
             [py, "scripts/monthly_update_guard.py", "--status"],
             {0, 2, 3},
             ["本期官方發布窗口"],
+            requires_land_intel_db=True,
         ),
         Check(
             "Schedule status read-only",
             [py, "scripts/check_update_schedule.py"],
             {0},
             ["LAND 更新狀態檢查"],
+            requires_land_intel_db=True,
         ),
         Check(
             "HousePro active v2 ID lookup",
