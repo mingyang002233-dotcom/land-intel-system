@@ -48,6 +48,7 @@ CA_CERT_DER = CERT_DIR / "laoxiao-map-ca.der"
 SERVER_CERT = CERT_DIR / "laoxiao-map-server.crt"
 SERVER_KEY = CERT_DIR / "laoxiao-map-server.key"
 PUBLIC_BASE_URL = os.environ.get("LAOXIAO_MAP_PUBLIC_URL", "https://100.82.150.41:8788").rstrip("/")
+LOGIN_SESSION_DAYS = int(os.environ.get("LAOXIAO_MAP_LOGIN_SESSION_DAYS", "180"))
 
 DEFAULT_RADIUS_M = 500
 MAX_RADIUS_M = 3000
@@ -3430,7 +3431,7 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("LAOXIAO_MAP_HTTPS", "0") == "1",
-    PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+    PERMANENT_SESSION_LIFETIME=timedelta(days=LOGIN_SESSION_DAYS),
 )
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
@@ -3481,7 +3482,7 @@ def require_login():
 
 @app.get("/login")
 def login():
-    return render_template_string(LOGIN_HTML, error="")
+    return render_template_string(LOGIN_HTML, error="", app_url=PUBLIC_BASE_URL, session_days=LOGIN_SESSION_DAYS)
 
 
 @app.post("/login")
@@ -3491,7 +3492,7 @@ def login_post():
         session.permanent = True
         session["ok"] = True
         return redirect(url_for("index"))
-    return render_template_string(LOGIN_HTML, error="密碼錯誤")
+    return render_template_string(LOGIN_HTML, error="密碼錯誤", app_url=PUBLIC_BASE_URL, session_days=LOGIN_SESSION_DAYS)
 
 
 @app.get("/install")
@@ -3631,12 +3632,14 @@ LOGIN_HTML = """
     input, button { width: 100%; box-sizing: border-box; font-size: 16px; padding: 12px; border-radius: 6px; }
     input { border: 1px solid #b8c2cc; }
     button { margin-top: 12px; color: white; border: 0; background: #2166a5; font-weight: 700; }
+    .hint { color: #526070; font-size: 13px; line-height: 1.45; margin: -6px 0 12px; word-break: break-all; }
     .error { color: #b42318; min-height: 24px; margin-top: 8px; }
   </style>
 </head>
 <body>
   <form method="post">
     <h1>老蕭土地拜訪地圖</h1>
+    <div class="hint">固定用 {{ app_url }}；換 http/https、8787/8788、127.0.0.1/100.82... 會被手機視為不同登入。此裝置可保留約 {{ session_days }} 天。</div>
     <input name="password" type="password" placeholder="密碼" autofocus>
     <button>進入</button>
     <div class="error">{{ error }}</div>
